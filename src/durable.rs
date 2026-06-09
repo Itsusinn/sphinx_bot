@@ -15,14 +15,52 @@ pub struct UserWatchDO {
     env: Env,
 }
 
+impl UserWatchDO {
+    /// Clear the pending alarm and delete the stored group welcome message.
+    /// Invoked once the user is resolved (verified or banned) so the ban watch
+    /// doesn't fire redundantly and the welcome message doesn't linger.
+    async fn cancel(&self) -> Result<Response> {
+        let chat_id: i64 = self.state.storage().get("chat_id").await?.unwrap_or(0);
+        let msg_id: u32 = self.state.storage().get("msg_id").await?.unwrap_or(0);
+
+        let _ = self.state.storage().delete_alarm().await;
+
+        if chat_id != 0 && msg_id > 0 {
+            if let Ok(token) = self.env.var("TELEGRAM_BOT_TOKEN") {
+                let bot = Client::new(Executor::new(), token.to_string().trim().to_string());
+                if let Err(e) = bot
+                    .execute(DeleteMessage {
+                        chat_id,
+                        message_id: msg_id,
+                    })
+                    .await
+                {
+                    console_error!(
+                        "UserWatchDO: cancel failed to delete welcome msg in {}: {:?}",
+                        chat_id,
+                        e
+                    );
+                }
+            }
+        }
+
+        console_log!("UserWatchDO: watch cancelled for chat {}", chat_id);
+        Response::ok("Cancelled")
+    }
+}
+
 impl DurableObject for UserWatchDO {
     fn new(state: State, env: Env) -> Self {
         Self { state, env }
     }
 
-    /// Receive scheduling request: ?chat_id=xxx&user_id=xxx
+    /// Route requests: `/cancel` tears down a watch, anything else schedules one.
     async fn fetch(&self, req: Request) -> Result<Response> {
         let url = req.url()?;
+        let action = url.path_segments().and_then(|s| s.last()).unwrap_or("");
+        if action == "cancel" {
+            return self.cancel().await;
+        }
         let chat_id: i64 = url
             .query_pairs()
             .find(|(k, _)| k == "chat_id")
@@ -48,7 +86,10 @@ impl DurableObject for UserWatchDO {
         self.state.storage().put("msg_id", msg_id).await?;
 
         // Set alarm for 2 minutes from now
-        self.state.storage().set_alarm(Duration::from_secs(120)).await?;
+        self.state
+            .storage()
+            .set_alarm(Duration::from_secs(120))
+            .await?;
 
         console_log!(
             "UserWatchDO: alarm set for user {} in group {} (+2min)",
@@ -147,6 +188,9 @@ impl DurableObject for UserWatchDO {
                     chat_id
                 );
             }
+
+            // User is resolved — drop the stale AuthHub pending entry.
+            let _ = crate::auth_remove_pending(&self.env, user_id, chat_id).await;
         } else {
             console_log!(
                 "UserWatchDO: user {} in group {} verified within 2min, skipping",

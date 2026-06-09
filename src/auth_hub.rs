@@ -25,10 +25,7 @@ impl DurableObject for AuthHub {
             return Response::error("user_id required", 400);
         }
 
-        let action = url
-            .path_segments()
-            .and_then(|s| s.last())
-            .unwrap_or("");
+        let action = url.path_segments().and_then(|s| s.last()).unwrap_or("");
 
         let key = format!("user_idx:{}", user_id);
 
@@ -43,7 +40,8 @@ impl DurableObject for AuthHub {
                     return Response::error("group_id required", 400);
                 }
 
-                let mut groups: Vec<i64> = self.state.storage().get(&key).await?.unwrap_or_default();
+                let mut groups: Vec<i64> =
+                    self.state.storage().get(&key).await?.unwrap_or_default();
                 if !groups.contains(&group_id) {
                     groups.push(group_id);
                 }
@@ -60,7 +58,8 @@ impl DurableObject for AuthHub {
                     return Response::error("group_id required", 400);
                 }
 
-                let mut groups: Vec<i64> = self.state.storage().get(&key).await?.unwrap_or_default();
+                let mut groups: Vec<i64> =
+                    self.state.storage().get(&key).await?.unwrap_or_default();
                 groups.retain(|g| *g != group_id);
                 if groups.is_empty() {
                     self.state.storage().delete(&key).await?;

@@ -2,7 +2,6 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
-use turingram::client::Error as TgramError;
 use turingram::client::{Client, worker_0_8::Executor};
 use turingram::methods::{AnswerCallbackQuery, SendMessage};
 use turingram::types::{
@@ -129,6 +128,19 @@ impl turingram::methods::Method for DeleteMessage {
     const NAME: &str = "deleteMessage";
 }
 
+#[derive(Debug, Serialize)]
+struct EditMessageReplyMarkup {
+    chat_id: i64,
+    message_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<ReplyMarkup>,
+}
+
+impl turingram::methods::Method for EditMessageReplyMarkup {
+    type Response = Value;
+    const NAME: &str = "editMessageReplyMarkup";
+}
+
 #[derive(Deserialize)]
 struct QuestionItem {
     text: String,
@@ -162,8 +174,6 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
         Ok(t) => t.to_string(),
         Err(_) => return Response::error("TELEGRAM_BOT_TOKEN missing", 500),
     };
-
-
 
     let monitored_groups: HashSet<i64> = match env.var("MONITORED_GROUPS") {
         Ok(v) => v
@@ -236,7 +246,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
             }
         }
         UpdateKind::CallbackQuery(query) => {
-            if let Err(e) = handle_callback(&bot, &query, &questions, &bot_username, &env).await {
+            if let Err(e) = handle_callback(&bot, &query, &questions, &env).await {
                 console_error!("handle_callback error: {:?}", e);
             }
         }
@@ -258,10 +268,11 @@ async fn handle_text(
     questions: &[QuestionItem],
     bot_username: &str,
 ) -> Result<()> {
-
     if text.starts_with('/') {
         let parts: Vec<&str> = text.split_whitespace().collect();
-        match parts[0] {
+        // Strip the `@botname` suffix so group commands like `/chatid@SphinxBot` match.
+        let cmd = parts[0].split('@').next().unwrap_or(parts[0]);
+        match cmd {
             "/start" => {
                 let payload = parts.get(1).copied();
                 handle_start(bot, chat_id, env, payload, questions, bot_username).await?;
@@ -394,7 +405,11 @@ async fn auth_add_pending(env: &Env, user_id: i64, group_id: i64) -> anyhow::Res
     Ok(())
 }
 
-async fn auth_remove_pending(env: &Env, user_id: i64, group_id: i64) -> anyhow::Result<()> {
+pub(crate) async fn auth_remove_pending(
+    env: &Env,
+    user_id: i64,
+    group_id: i64,
+) -> anyhow::Result<()> {
     let stub = auth_stub(env).await?;
     let url = format!(
         "https://do/remove_pending?user_id={}&group_id={}",
@@ -416,12 +431,7 @@ async fn auth_get_pending(env: &Env, user_id: i64) -> anyhow::Result<Vec<i64>> {
 
 /// Handle service messages — detect new members.
 /// Schedule a Durable Object alarm to check the user after 2 minutes.
-async fn schedule_user_watch(
-    env: &Env,
-    chat_id: i64,
-    user_id: i64,
-    msg_id: u32,
-) -> Result<()> {
+async fn schedule_user_watch(env: &Env, chat_id: i64, user_id: i64, msg_id: u32) -> Result<()> {
     let stub = env
         .durable_object("USER_WATCH_DO")?
         .id_from_name(&format!("watch_{}_{}", chat_id, user_id))?
@@ -431,6 +441,20 @@ async fn schedule_user_watch(
         "https://do/schedule?chat_id={}&user_id={}&msg_id={}",
         chat_id, user_id, msg_id
     );
+    let req = Request::new(&url, Method::Post)?;
+    stub.fetch_with_request(req).await?;
+    Ok(())
+}
+
+/// Cancel a pending user-watch: clears the alarm and deletes the group
+/// welcome message. Called once a user has been resolved (verified or banned).
+async fn cancel_user_watch(env: &Env, chat_id: i64, user_id: i64) -> Result<()> {
+    let stub = env
+        .durable_object("USER_WATCH_DO")?
+        .id_from_name(&format!("watch_{}_{}", chat_id, user_id))?
+        .get_stub()?;
+
+    let url = format!("https://do/cancel?chat_id={}&user_id={}", chat_id, user_id);
     let req = Request::new(&url, Method::Post)?;
     stub.fetch_with_request(req).await?;
     Ok(())
@@ -484,7 +508,12 @@ async fn handle_service_msg(
 
         // Register pending auth in AuthHub
         if let Err(e) = auth_add_pending(env, user_id, chat_id).await {
-            console_error!("auth_add_pending error for user {} in {}: {:?}", user_id, chat_id, e);
+            console_error!(
+                "auth_add_pending error for user {} in {}: {:?}",
+                user_id,
+                chat_id,
+                e
+            );
         }
 
         // Suspend new member — restrict all permissions and set tag
@@ -578,10 +607,12 @@ async fn verify_user(bot: &Client<Executor>, group_id: i64, user_id: i64) -> Res
             can_send_polls: Some(true),
             can_send_other_messages: Some(true),
             can_add_web_page_previews: Some(true),
-            can_change_info: Some(true),
-            can_invite_users: Some(true),
-            can_pin_messages: Some(true),
-            can_manage_topics: Some(true),
+            // Leave group-management permissions off — these should follow the
+            // group's default member permissions, not be granted per-user here.
+            can_change_info: Some(false),
+            can_invite_users: Some(false),
+            can_pin_messages: Some(false),
+            can_manage_topics: Some(false),
         },
         until_date: None,
         use_independent_chat_permissions: None,
@@ -602,7 +633,6 @@ async fn handle_callback(
     bot: &Client<Executor>,
     query: &turingram::types::CallbackQuery,
     questions: &[QuestionItem],
-    bot_username: &str,
     env: &Env,
 ) -> Result<()> {
     let data = match &query.data {
@@ -611,7 +641,7 @@ async fn handle_callback(
     };
 
     let parts: Vec<&str> = data.split(':').collect();
-    if parts.len() < 2 || (parts[0] != "verify" && parts[0] != "answer" && parts[0] != "unban") {
+    if parts.len() < 2 || (parts[0] != "answer" && parts[0] != "unban") {
         return Ok(());
     }
 
@@ -637,11 +667,48 @@ async fn handle_callback(
             Err(_) => return Ok(()),
         };
 
+        // Remove the inline keyboard so the option buttons can't be clicked again.
+        if let Some(msg) = &query.message {
+            let _ = bot
+                .execute(EditMessageReplyMarkup {
+                    chat_id: msg.chat.id,
+                    message_id: msg.id,
+                    reply_markup: None,
+                })
+                .await;
+        }
+
+        // Guard against stale/duplicate clicks: only act while the user is still
+        // suspended. Without this, a verified user could self-ban by clicking a
+        // wrong option, or a banned user could un-ban themselves by re-clicking
+        // the correct one from an old message.
+        let still_suspending = match bot
+            .execute(GetChatMember {
+                chat_id: group_id,
+                user_id,
+            })
+            .await
+        {
+            Ok(m) => m.get("tag").and_then(|t| t.as_str()).unwrap_or("") == "suspending",
+            Err(_) => false,
+        };
+        if !still_suspending {
+            bot.execute(AnswerCallbackQuery {
+                callback_query_id: query.id.clone(),
+                text: Some("⚠️ 该验证已失效或你无需验证。".to_string()),
+                show_alert: true,
+            })
+            .await?;
+            return Ok(());
+        }
+
         if let Some(q) = questions.get(q_idx) {
             if q.correct.contains(&opt_idx) {
                 verify_user(bot, group_id, user_id).await?;
-                // Clean up AuthHub pending entry
+                // Clean up AuthHub pending entry and cancel the pending ban watch
+                // (which also deletes the group welcome message).
                 let _ = auth_remove_pending(env, user_id, group_id).await;
+                let _ = cancel_user_watch(env, group_id, user_id).await;
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
                     text: Some("✅ 回答正确！验证成功！".to_string()),
@@ -659,14 +726,24 @@ async fn handle_callback(
                     })
                     .await?;
             } else {
-                // Wrong answer — ban user for 1 week
+                // Wrong answer — clear the suspending tag, ban for 1 week, and
+                // clean up pending state + the group welcome message.
                 let until = Date::now().as_millis() / 1000 + 7 * 24 * 3600;
+                let _ = bot
+                    .execute(SetChatMemberTag {
+                        chat_id: group_id,
+                        user_id,
+                        tag: Some(String::new()),
+                    })
+                    .await;
                 bot.execute(BanChatMember {
                     chat_id: group_id,
                     user_id,
                     until_date: Some(until),
                 })
                 .await?;
+                let _ = auth_remove_pending(env, user_id, group_id).await;
+                let _ = cancel_user_watch(env, group_id, user_id).await;
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
                     text: Some("❌ 回答错误，你已被移出群组，一周后可重新验证。".to_string()),
@@ -781,60 +858,6 @@ async fn handle_callback(
         return Ok(());
     }
 
-    //
-    // verify:{group_id} — button clicked in group, redirect to private chat
-    //
-    bot.execute(AnswerCallbackQuery {
-        callback_query_id: query.id.clone(),
-        text: Some("📩 请查看私聊消息完成验证...".to_string()),
-        show_alert: false,
-    })
-    .await?;
-
-    let pm_button = InlineKeyboardButton {
-        text: "✅ 点击验证身份".to_string(),
-        kind: InlineKeyboardButtonKind::Url {
-            url: format!("https://t.me/{}?start=verify_{}", bot_username, group_id),
-        },
-    };
-    let pm_markup = ReplyMarkup::InlineKeyboard {
-        inline_keyboard: vec![vec![pm_button]],
-    };
-
-    let result = bot
-        .execute(SendMessage {
-            chat_id: user_id,
-            text: "👋 你好！\n\n请点击下方按钮完成在群组中的身份验证。\n\nPlease click the button below to verify your identity."
-                .to_string(),
-            parse_mode: None,
-            entities: None,
-            reply_parameters: None,
-            reply_markup: Some(pm_markup),
-        })
-        .await;
-
-    match result {
-        Ok(_) => {
-            console_log!("Private verify prompt sent to user {}", user_id);
-        }
-        Err(TgramError::Api {
-            error_code: 403, ..
-        }) => {
-            console_log!("Cannot send to user {} (hasn't started bot)", user_id);
-            bot.execute(AnswerCallbackQuery {
-                callback_query_id: query.id.clone(),
-                text: Some(format!(
-                    "⚠️ 请先私聊 @{} 发送 /start，然后重新点击验证按钮。",
-                    bot_username
-                )),
-                show_alert: true,
-            })
-            .await?;
-        }
-        Err(e) => {
-            console_error!("Failed to send private msg: {:?}", e);
-        }
-    };
     Ok(())
 }
 
