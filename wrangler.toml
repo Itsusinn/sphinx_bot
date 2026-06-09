@@ -3,7 +3,10 @@ main = "build/worker/shim.mjs"
 compatibility_date = "2024-04-24"
 
 [build]
-command = "cargo install worker-build && worker-build --release"
+# Pin worker-build to match the `worker = 0.8.1` stack (wasm-bindgen 0.2.118).
+# Without the pin, `cargo install` grabs the latest worker-build, which requires
+# a newer wasm-bindgen and breaks the build.
+command = "cargo install worker-build --version 0.8.1 --locked && worker-build --release"
 
 [[durable_objects.bindings]]
 name = "USER_WATCH_DO"
