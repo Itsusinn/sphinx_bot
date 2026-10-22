@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1.1.2+spec-1.1.0"
 anyhow = "1.0.102"
+futures = { version = "0.3.32", default-features = false, features = ["std"] }
 
 [lib]
 crate-type = ["cdylib", "rlib"]

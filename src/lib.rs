@@ -42,6 +42,10 @@ struct ChatPermissions {
     #[serde(skip_serializing_if = "Option::is_none")]
     can_add_web_page_previews: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    can_react_to_messages: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_edit_tag: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     can_change_info: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     can_invite_users: Option<bool>,
@@ -49,6 +53,29 @@ struct ChatPermissions {
     can_pin_messages: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     can_manage_topics: Option<bool>,
+}
+
+impl ChatPermissions {
+    fn all(allowed: bool) -> Self {
+        Self {
+            can_send_messages: Some(allowed),
+            can_send_audios: Some(allowed),
+            can_send_documents: Some(allowed),
+            can_send_photos: Some(allowed),
+            can_send_videos: Some(allowed),
+            can_send_video_notes: Some(allowed),
+            can_send_voice_notes: Some(allowed),
+            can_send_polls: Some(allowed),
+            can_send_other_messages: Some(allowed),
+            can_add_web_page_previews: Some(allowed),
+            can_react_to_messages: Some(allowed),
+            can_edit_tag: Some(allowed),
+            can_change_info: Some(allowed),
+            can_invite_users: Some(allowed),
+            can_pin_messages: Some(allowed),
+            can_manage_topics: Some(allowed),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -170,6 +197,32 @@ fn pick_question(questions: &[QuestionItem], user_id: i64) -> Option<(usize, &Qu
 
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Result<Response> {
+    if req.method() == Method::Get {
+        return Response::ok("Sphinx bot worker is running");
+    }
+    if req.method() != Method::Post {
+        return Response::error("Method not allowed", 405);
+    }
+
+    // Authenticate before decoding an update or making any Telegram/DO calls.
+    // Do not fall back to accepting unsigned updates when configuration is absent.
+    let webhook_secret = match env.secret("TELEGRAM_WEBHOOK_SECRET") {
+        Ok(secret) => secret.to_string(),
+        Err(_) => return Response::error("TELEGRAM_WEBHOOK_SECRET missing", 500),
+    };
+    if webhook_secret.is_empty()
+        || webhook_secret.len() > 256
+        || !webhook_secret
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Response::error("TELEGRAM_WEBHOOK_SECRET invalid", 500);
+    }
+    let supplied_secret = req.headers().get("X-Telegram-Bot-Api-Secret-Token")?;
+    if supplied_secret.as_deref() != Some(webhook_secret.as_str()) {
+        return Response::error("Forbidden", 403);
+    }
+
     let token = match env.var("TELEGRAM_BOT_TOKEN") {
         Ok(t) => t.to_string(),
         Err(_) => return Response::error("TELEGRAM_BOT_TOKEN missing", 500),
@@ -195,10 +248,6 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
     let questions = load_questions();
     let bot = Client::new(Executor::new(), token.trim().to_string());
     let mut req = req;
-
-    if req.method() != Method::Post {
-        return Response::ok("Sphinx bot worker is running");
-    }
 
     let update: Update = match req.json().await {
         Ok(u) => u,
@@ -227,12 +276,13 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
                     .await
                     {
                         console_error!("handle_text error: {:?}", e);
+                        return Response::error("Update processing failed", 503);
                     }
                 }
                 MessageKind::Other(raw) => {
                     if let Err(e) = handle_service_msg(
-                        &bot,
                         chat_id,
+                        msg.id,
                         &raw,
                         &monitored_groups,
                         &bot_username,
@@ -241,6 +291,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
                     .await
                     {
                         console_error!("handle_service_msg error: {:?}", e);
+                        return Response::error("Update processing failed", 503);
                     }
                 }
             }
@@ -248,6 +299,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
         UpdateKind::CallbackQuery(query) => {
             if let Err(e) = handle_callback(&bot, &query, &questions, &env).await {
                 console_error!("handle_callback error: {:?}", e);
+                return Response::error("Update processing failed", 503);
             }
         }
         _ => {
@@ -401,7 +453,13 @@ async fn auth_add_pending(env: &Env, user_id: i64, group_id: i64) -> anyhow::Res
         user_id, group_id
     );
     let req = Request::new(&url, Method::Post)?;
-    stub.fetch_with_request(req).await?;
+    let response = stub.fetch_with_request(req).await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!(
+            "pending-state registration returned HTTP {}",
+            response.status_code()
+        );
+    }
     Ok(())
 }
 
@@ -416,7 +474,13 @@ pub(crate) async fn auth_remove_pending(
         user_id, group_id
     );
     let req = Request::new(&url, Method::Post)?;
-    stub.fetch_with_request(req).await?;
+    let response = stub.fetch_with_request(req).await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!(
+            "pending-state removal returned HTTP {}",
+            response.status_code()
+        );
+    }
     Ok(())
 }
 
@@ -429,41 +493,43 @@ async fn auth_get_pending(env: &Env, user_id: i64) -> anyhow::Result<Vec<i64>> {
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Handle service messages — detect new members.
-/// Schedule a Durable Object alarm to check the user after 2 minutes.
-async fn schedule_user_watch(env: &Env, chat_id: i64, user_id: i64, msg_id: u32) -> Result<()> {
-    let stub = env
+/// Route all membership mutations through the user's Durable Object owner.
+async fn user_watch_stub(env: &Env, chat_id: i64, user_id: i64) -> Result<Stub> {
+    Ok(env
         .durable_object("USER_WATCH_DO")?
         .id_from_name(&format!("watch_{}_{}", chat_id, user_id))?
-        .get_stub()?;
-
-    let url = format!(
-        "https://do/schedule?chat_id={}&user_id={}&msg_id={}",
-        chat_id, user_id, msg_id
-    );
-    let req = Request::new(&url, Method::Post)?;
-    stub.fetch_with_request(req).await?;
-    Ok(())
+        .get_stub()?)
 }
 
-/// Cancel a pending user-watch: clears the alarm and deletes the group
-/// welcome message. Called once a user has been resolved (verified or banned).
-async fn cancel_user_watch(env: &Env, chat_id: i64, user_id: i64) -> Result<()> {
-    let stub = env
-        .durable_object("USER_WATCH_DO")?
-        .id_from_name(&format!("watch_{}_{}", chat_id, user_id))?
-        .get_stub()?;
-
-    let url = format!("https://do/cancel?chat_id={}&user_id={}", chat_id, user_id);
-    let req = Request::new(&url, Method::Post)?;
-    stub.fetch_with_request(req).await?;
-    Ok(())
-}
-
-/// Handle service messages — detect new members.
-async fn handle_service_msg(
-    bot: &Client<Executor>,
+async fn resolve_user_watch(
+    env: &Env,
     chat_id: i64,
+    user_id: i64,
+    correct: bool,
+) -> Result<durable::Resolution> {
+    let stub = user_watch_stub(env, chat_id, user_id).await?;
+    let req = Request::new(
+        &format!(
+            "https://do/resolve?chat_id={}&user_id={}&correct={}",
+            chat_id, user_id, correct
+        ),
+        Method::Post,
+    )?;
+    let mut response = stub.fetch_with_request(req).await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!(
+            "verification owner returned HTTP {}",
+            response.status_code()
+        );
+    }
+    Ok(response.json().await?)
+}
+
+/// The service-message ID identifies an admission attempt. Redelivering an old
+/// update must not re-restrict a verified user or restart a newer attempt.
+async fn handle_service_msg(
+    chat_id: i64,
+    join_id: u32,
     raw: &Value,
     monitored: &HashSet<i64>,
     bot_username: &str,
@@ -472,32 +538,21 @@ async fn handle_service_msg(
     if !monitored.contains(&chat_id) {
         return Ok(());
     }
-
     let Some(new_members) = raw.get("new_chat_members").and_then(|v| v.as_array()) else {
         return Ok(());
     };
-
-    if new_members.is_empty() {
-        return Ok(());
-    }
-
     for member in new_members {
-        let user_id = match member.get("id").and_then(|v| v.as_i64()) {
-            Some(id) => id,
-            None => continue,
+        let Some(user_id) = member.get("id").and_then(|v| v.as_i64()) else {
+            continue;
         };
-
-        // Skip bots
         if member
             .get("is_bot")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            console_log!("Skipping bot user {}", user_id);
             continue;
         }
-
-        let first_name = member
+        let name = member
             .get("first_name")
             .and_then(|v| v.as_str())
             .unwrap_or("User");
@@ -505,86 +560,29 @@ async fn handle_service_msg(
             .get("username")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-
-        // Register pending auth in AuthHub
-        if let Err(e) = auth_add_pending(env, user_id, chat_id).await {
-            console_error!(
-                "auth_add_pending error for user {} in {}: {:?}",
-                user_id,
-                chat_id,
-                e
-            );
-        }
-
-        // Suspend new member — restrict all permissions and set tag
-        let until = Date::now().as_millis() / 1000 + 3600;
-        bot.execute(RestrictChatMember {
+        let join = durable::JoinRequest {
             chat_id,
             user_id,
-            permissions: ChatPermissions {
-                can_send_messages: Some(false),
-                can_send_audios: Some(false),
-                can_send_documents: Some(false),
-                can_send_photos: Some(false),
-                can_send_videos: Some(false),
-                can_send_video_notes: Some(false),
-                can_send_voice_notes: Some(false),
-                can_send_polls: Some(false),
-                can_send_other_messages: Some(false),
-                can_add_web_page_previews: Some(false),
-                can_change_info: Some(false),
-                can_invite_users: Some(false),
-                can_pin_messages: Some(false),
-                can_manage_topics: Some(false),
+            join_id,
+            display_name: if username.is_empty() {
+                name.to_string()
+            } else {
+                format!("@{}", username)
             },
-            until_date: Some(until),
-            use_independent_chat_permissions: None,
-        })
-        .await?;
-        bot.execute(SetChatMemberTag {
-            chat_id,
-            user_id,
-            tag: Some("suspending".to_string()),
-        })
-        .await?;
-
-        let display_name = if !username.is_empty() {
-            format!("@{}", username)
-        } else {
-            first_name.to_string()
+            bot_username: bot_username.to_string(),
         };
-
-        let button = InlineKeyboardButton {
-            text: "🔐 验证身份".to_string(),
-            kind: InlineKeyboardButtonKind::Url {
-                url: format!("https://t.me/{}?start=verify_{}", bot_username, chat_id),
-            },
-        };
-        let markup = ReplyMarkup::InlineKeyboard {
-            inline_keyboard: vec![vec![button]],
-        };
-
-        let welcome_msg = bot
-            .execute(SendMessage {
-                chat_id,
-                text: format!(
-                    "👋 欢迎 {} 加入群组！\n\n请点击下方按钮进行身份验证。\nWelcome! Please verify your identity.",
-                    display_name
-                ),
-                parse_mode: None,
-                entities: None,
-                reply_parameters: None,
-                reply_markup: Some(markup),
-            })
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_body(Some(serde_json::to_string(&join)?.into()));
+        let request = Request::new_with_init("https://do/join", &init)?;
+        let response = user_watch_stub(env, chat_id, user_id)
+            .await?
+            .fetch_with_request(request)
             .await?;
-
-        // Schedule alarm to check user after 2 minutes
-        if let Err(e) = schedule_user_watch(env, chat_id, user_id, welcome_msg.id).await {
-            console_error!(
-                "Failed to schedule watch for user {} in group {}: {:?}",
-                user_id,
-                chat_id,
-                e
+        if !(200..300).contains(&response.status_code()) {
+            anyhow::bail!(
+                "registration owner returned HTTP {}",
+                response.status_code()
             );
         }
     }
@@ -596,24 +594,9 @@ async fn verify_user(bot: &Client<Executor>, group_id: i64, user_id: i64) -> Res
     bot.execute(RestrictChatMember {
         chat_id: group_id,
         user_id,
-        permissions: ChatPermissions {
-            can_send_messages: Some(true),
-            can_send_audios: Some(true),
-            can_send_documents: Some(true),
-            can_send_photos: Some(true),
-            can_send_videos: Some(true),
-            can_send_video_notes: Some(true),
-            can_send_voice_notes: Some(true),
-            can_send_polls: Some(true),
-            can_send_other_messages: Some(true),
-            can_add_web_page_previews: Some(true),
-            // Leave group-management permissions off — these should follow the
-            // group's default member permissions, not be granted per-user here.
-            can_change_info: Some(false),
-            can_invite_users: Some(false),
-            can_pin_messages: Some(false),
-            can_manage_topics: Some(false),
-        },
+        // Telegram requires every permission to be true to lift the individual
+        // restriction; the user then follows the group's default permissions.
+        permissions: ChatPermissions::all(true),
         until_date: None,
         use_independent_chat_permissions: None,
     })
@@ -667,7 +650,16 @@ async fn handle_callback(
             Err(_) => return Ok(()),
         };
 
-        // Remove the inline keyboard so the option buttons can't be clicked again.
+        let Some(q) = questions.get(q_idx) else {
+            return Ok(());
+        };
+        if opt_idx >= q.options.len() {
+            return Ok(());
+        }
+        let resolution =
+            resolve_user_watch(env, group_id, user_id, q.correct.contains(&opt_idx)).await?;
+
+        // Only consume the keyboard after the owner accepted the attempt.
         if let Some(msg) = &query.message {
             let _ = bot
                 .execute(EditMessageReplyMarkup {
@@ -677,22 +669,7 @@ async fn handle_callback(
                 })
                 .await;
         }
-
-        // Guard against stale/duplicate clicks: only act while the user is still
-        // suspended. Without this, a verified user could self-ban by clicking a
-        // wrong option, or a banned user could un-ban themselves by re-clicking
-        // the correct one from an old message.
-        let still_suspending = match bot
-            .execute(GetChatMember {
-                chat_id: group_id,
-                user_id,
-            })
-            .await
-        {
-            Ok(m) => m.get("tag").and_then(|t| t.as_str()).unwrap_or("") == "suspending",
-            Err(_) => false,
-        };
-        if !still_suspending {
+        if resolution == durable::Resolution::AlreadyResolved {
             bot.execute(AnswerCallbackQuery {
                 callback_query_id: query.id.clone(),
                 text: Some("⚠️ 该验证已失效或你无需验证。".to_string()),
@@ -704,11 +681,6 @@ async fn handle_callback(
 
         if let Some(q) = questions.get(q_idx) {
             if q.correct.contains(&opt_idx) {
-                verify_user(bot, group_id, user_id).await?;
-                // Clean up AuthHub pending entry and cancel the pending ban watch
-                // (which also deletes the group welcome message).
-                let _ = auth_remove_pending(env, user_id, group_id).await;
-                let _ = cancel_user_watch(env, group_id, user_id).await;
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
                     text: Some("✅ 回答正确！验证成功！".to_string()),
@@ -726,24 +698,6 @@ async fn handle_callback(
                     })
                     .await?;
             } else {
-                // Wrong answer — clear the suspending tag, ban for 1 week, and
-                // clean up pending state + the group welcome message.
-                let until = Date::now().as_millis() / 1000 + 7 * 24 * 3600;
-                let _ = bot
-                    .execute(SetChatMemberTag {
-                        chat_id: group_id,
-                        user_id,
-                        tag: Some(String::new()),
-                    })
-                    .await;
-                bot.execute(BanChatMember {
-                    chat_id: group_id,
-                    user_id,
-                    until_date: Some(until),
-                })
-                .await?;
-                let _ = auth_remove_pending(env, user_id, group_id).await;
-                let _ = cancel_user_watch(env, group_id, user_id).await;
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
                     text: Some("❌ 回答错误，你已被移出群组，一周后可重新验证。".to_string()),
@@ -947,8 +901,12 @@ async fn handle_start(
             })
             .await?;
         } else {
-            // No question — verify immediately
-            verify_user(bot, group_id, chat_id).await?;
+            // Even an empty question bank must use the same serialized owner.
+            if resolve_user_watch(env, group_id, chat_id, true).await?
+                != durable::Resolution::Verified
+            {
+                return Ok(());
+            }
             bot.execute(SendMessage {
                             chat_id,
                             text: "✅ 验证成功！你已在群组中完成身份验证。\n\nVerification successful! You are now verified in the group."

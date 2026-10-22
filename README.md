@@ -11,6 +11,8 @@ New members are restricted (suspended) upon joining and must pass a verification
 | Secret | Required | Description |
 |--------|----------|-------------|
 | `TELEGRAM_BOT_TOKEN` | ✅ | Bot token from [@BotFather](https://t.me/botfather) |
+| `TELEGRAM_WEBHOOK_SECRET` | ✅ | A random secret shared with Telegram's `setWebhook` `secret_token`; 1–256 characters from `A-Z`, `a-z`, `0-9`, `_`, `-` |
+| `BOT_USERNAME` | ✅ | Bot username without the leading `@`, used for verification links |
 | `MONITORED_GROUPS` | ✅ | Comma-separated group IDs to monitor (e.g. `-1001234567890,-1009876543210`) |
 
 Set a secret:
@@ -69,6 +71,8 @@ npx wrangler login
 
 # Set secrets
 npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler secret put BOT_USERNAME
 npx wrangler secret put MONITORED_GROUPS
 
 # Deploy
@@ -77,12 +81,15 @@ npm run deploy
 
 ### 3. Set Webhook
 
-After deploying, set the Telegram webhook to your Worker URL:
+After deploying, set the Telegram webhook to your Worker URL, using the exact same random secret stored in `TELEGRAM_WEBHOOK_SECRET`:
 
 ```bash
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  -d "url=https://sphinx-bot.your-subdomain.workers.dev"
+  -d "url=https://sphinx-bot.your-subdomain.workers.dev" \
+  -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
 ```
+
+When upgrading an existing deployment, set the new Worker secret and update `setWebhook` with the matching `secret_token`. POST requests with a missing or incorrect `X-Telegram-Bot-Api-Secret-Token` header are rejected with HTTP 403. A missing or invalid Worker secret causes HTTP 500; unsigned updates are never accepted. GET remains a public health check.
 
 Verify it's working:
 ```bash
@@ -99,10 +106,22 @@ Add the bot as an administrator in your group with these permissions:
 
 ### Local Development
 
-```bash
-echo "TELEGRAM_BOT_TOKEN=your-token" > .dev.vars
-npm run dev
+Create an ignored `.dev.vars` file:
+
+```dotenv
+TELEGRAM_BOT_TOKEN=your-token
+TELEGRAM_WEBHOOK_SECRET=your-random-webhook-secret
+BOT_USERNAME=YourBotUsername
+MONITORED_GROUPS=-1001234567890
 ```
+
+Run `npm run dev`. Local webhook requests must also include the matching `X-Telegram-Bot-Api-Secret-Token` header.
+
+### Regression Tests
+
+Run `npm ci` and `npm test` after installing Rust's `wasm32-unknown-unknown` target and `worker-build` (see prerequisites). The test runner compiles a separate fixture under `target/` using `config.example.toml`, then executes the Worker and Durable Objects in Miniflare. Every Telegram request is intercepted by a local mock; tests do not read `.dev.vars` or contact real groups.
+
+The suite covers webhook authentication, concurrent verification/timeout decisions, transient API failures, redelivery, and permission restoration. To rerun against the last test build, use `node scripts/test.cjs --skip-build`.
 
 ## Architecture
 
@@ -115,3 +134,5 @@ User joins group
   → correct answer → unrestrict + clear tag
   → wrong answer → banned for 1 week
 ```
+
+One Durable Object per group/member serializes registration, answers, and timeouts, and persists the chosen outcome before applying it. Failed initialization and alarm operations are retried every 30 seconds; pending verification keeps its original two-minute deadline. Temporary failures do not clear pending state or silently lift restrictions. Successful verification removes the member's individual restrictions so the group's default permissions apply.
