@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::time::Duration;
 
 use futures::lock::Mutex;
@@ -14,11 +15,20 @@ use crate::{
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MembershipJoin {
+    // Telegram can reset update IDs after a week without updates.
+    pub date: i64,
+    pub update_id: u32,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct JoinRequest {
     pub chat_id: i64,
     pub user_id: i64,
     pub join_id: u32,
+    #[serde(default)]
+    pub membership_join: Option<MembershipJoin>,
     pub display_name: String,
     pub bot_username: String,
 }
@@ -39,6 +49,8 @@ struct Watch {
     chat_id: i64,
     user_id: i64,
     join_id: u32,
+    #[serde(default)]
+    membership_join: Option<MembershipJoin>,
     msg_id: u32,
     decision: Decision,
     ban_until: u64,
@@ -86,6 +98,7 @@ impl UserWatchDO {
             chat_id,
             user_id,
             join_id: 0,
+            membership_join: None,
             msg_id: self.state.storage().get("msg_id").await?.unwrap_or(0),
             decision: Decision::Pending,
             ban_until: 0,
@@ -136,22 +149,36 @@ impl UserWatchDO {
     }
 
     async fn join(&self, join: JoinRequest) -> Result<Response> {
-        if join.chat_id == 0 || join.user_id == 0 || join.join_id == 0 {
-            return Response::error("chat_id, user_id and join_id required", 400);
+        if join.chat_id == 0
+            || join.user_id == 0
+            || (join.join_id == 0 && join.membership_join.is_none())
+        {
+            return Response::error("Missing join target or event identifier", 400);
         }
-        let mut watch = match self.load().await? {
-            Some(watch)
-                if watch.join_id > join.join_id
-                    || (watch.join_id == join.join_id
-                        && watch.decision != Decision::Initializing) =>
-            {
-                return Response::ok("Already registered");
+        let previous = self.load().await?;
+        let ordering = previous.as_ref().map(|watch| match join.membership_join {
+            Some(event) => watch.membership_join.cmp(&Some(event)),
+            None => watch.join_id.cmp(&join.join_id),
+        });
+        let mut watch = match (ordering, previous) {
+            (Some(Ordering::Greater), _) => return Response::ok("Already registered"),
+            (Some(Ordering::Equal), Some(watch)) => {
+                if watch.decision != Decision::Initializing {
+                    return Response::ok("Already registered");
+                }
+                watch
             }
-            Some(watch) if watch.join_id == join.join_id => watch,
-            _ => Watch {
+            (_, previous) => Watch {
                 chat_id: join.chat_id,
                 user_id: join.user_id,
-                join_id: join.join_id,
+                join_id: if join.membership_join.is_some() {
+                    previous.as_ref().map_or(0, |watch| watch.join_id)
+                } else {
+                    join.join_id
+                },
+                membership_join: join
+                    .membership_join
+                    .or_else(|| previous.and_then(|watch| watch.membership_join)),
                 msg_id: 0,
                 decision: Decision::Initializing,
                 ban_until: 0,

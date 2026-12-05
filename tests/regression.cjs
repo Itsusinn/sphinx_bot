@@ -130,6 +130,14 @@ async function fixture(t, overrides = {}) {
   const joinUpdate = uid => ({ update_id: ++sequence, message: {
     message_id: ++sequence, date: 1, chat: chat(group), from: user(uid), new_chat_members: [user(uid)],
   } });
+  const memberUpdate = (uid, oldStatus = { status: 'left' }, newStatus = { status: 'member' }) => ({
+    update_id: ++sequence,
+    chat_member: {
+      chat: chat(group), date: 100, from: user(41),
+      old_chat_member: { user: user(uid), ...oldStatus },
+      new_chat_member: { user: user(uid), ...newStatus },
+    },
+  });
   const answerUpdate = (uid, option = 1) => ({ update_id: ++sequence, callback_query: {
     id: String(++sequence), from: user(uid), data: `answer:${group}:0:${option}`,
   } });
@@ -138,7 +146,7 @@ async function fixture(t, overrides = {}) {
     return ns.get(ns.idFromName(`watch_${group}_${uid}`));
   }
   return {
-    mf, calls, members, post, message, joinUpdate, answerUpdate,
+    mf, calls, members, post, message, joinUpdate, memberUpdate, answerUpdate,
     fail(method, remaining = 1, predicate = () => true) { failures.set(method, { remaining, predicate }); },
     hold(method, predicate = () => true) {
       const h = { method, predicate, started: latch(), release: latch(), used: false };
@@ -172,6 +180,55 @@ async function fixture(t, overrides = {}) {
     },
   };
 }
+
+test('membership-only joins require verification once and stale redelivery cannot replace a later join', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { JOIN_UPDATE_SOURCE: 'chat_member' });
+  const uid = 120;
+  f.members.set(uid, { status: 'member', tag: '' });
+  const first = f.memberUpdate(uid);
+  first.chat_member.via_join_request = true;
+  assert.equal((await f.post(first)).status, 200);
+  assert.equal(f.members.get(uid).tag, 'suspending');
+  assert.deepEqual(await f.pending(uid), [group]);
+
+  assert.equal((await f.answer(uid)).status, 200);
+  assert.equal((await f.post(first)).status, 200);
+  assert.equal((await f.post(f.joinUpdate(uid))).status, 200);
+  assert.equal(f.members.get(uid).status, 'member');
+
+  const rejoin = f.memberUpdate(uid);
+  // Telegram may reset the update ID after a week without updates.
+  rejoin.chat_member.date += 7 * 86400 + 1;
+  rejoin.update_id = 1;
+  assert.equal((await f.post(rejoin)).status, 200);
+  assert.equal((await f.post(first)).status, 200);
+  assert.equal(f.members.get(uid).tag, 'suspending');
+  assert.equal(f.calls.filter(c => c.method === 'restrictChatMember' && !c.p.permissions.can_send_messages).length, 2);
+});
+
+test('membership updates ignore promotions, in-place restrictions, exits, and bot accounts', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { JOIN_UPDATE_SOURCE: 'chat_member' });
+  const member = { status: 'member' };
+  const restricted = { status: 'restricted', is_member: true };
+  const left = { status: 'left' };
+  const unmonitored = f.memberUpdate(121);
+  unmonitored.chat_member.chat.id = -1002;
+  const updates = [
+    unmonitored,
+    f.memberUpdate(121, member, { status: 'administrator' }),
+    f.memberUpdate(121, member, restricted),
+    f.memberUpdate(121, restricted, member),
+    f.memberUpdate(121, restricted, left),
+    f.memberUpdate(121, left, { status: 'restricted', is_member: false }),
+    f.memberUpdate(121, left, { status: 'member', user: { ...user(121), is_bot: true } }),
+  ];
+  for (const update of updates) assert.equal((await f.post(update)).status, 200);
+  assert.deepEqual(f.calls, []);
+
+  f.members.set(121, { status: 'restricted', tag: '' });
+  assert.equal((await f.post(f.memberUpdate(121, { status: 'restricted', is_member: false }, restricted))).status, 200);
+  assert.equal(f.members.get(121).tag, 'suspending');
+});
 
 test('unsigned and incorrectly signed admin commands have no side effects', { timeout: 15000 }, async t => {
   const f = await fixture(t);

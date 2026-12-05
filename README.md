@@ -81,17 +81,20 @@ npm run deploy
 
 ### 3. Set Webhook
 
-After deploying, set the Telegram webhook to your Worker URL, using the exact same random secret stored in `TELEGRAM_WEBHOOK_SECRET`:
+For a new bot, set the Telegram webhook after deploying. When upgrading an existing bot from service-message verification, update its webhook before deploying this version. Use the exact same random secret stored in `TELEGRAM_WEBHOOK_SECRET`.
 
 ```bash
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -d "url=https://sphinx-bot.your-subdomain.workers.dev" \
-  -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
+  -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
+  --data-urlencode 'allowed_updates=["message","callback_query","chat_member"]'
 ```
 
-When upgrading an existing deployment, set the new Worker secret and update `setWebhook` with the matching `secret_token`. POST requests with a missing or incorrect `X-Telegram-Bot-Api-Secret-Token` header are rejected with HTTP 403. A missing or invalid Worker secret causes HTTP 500; unsigned updates are never accepted. GET remains a public health check.
+The deployed Worker uses `chat_member` updates to detect when a human member joins a monitored group. Telegram only sends these updates to bots that are group administrators and explicitly subscribe to `chat_member`. The `message` and `callback_query` subscriptions deliver commands and answers. Installations without the `JOIN_UPDATE_SOURCE` binding continue using `message.new_chat_members`.
 
-Verify it's working:
+POST requests with a missing or incorrect `X-Telegram-Bot-Api-Secret-Token` header receive HTTP 403. A missing or invalid Worker secret causes HTTP 500. GET is a public health check.
+
+Confirm that `allowed_updates` includes `chat_member`:
 ```bash
 curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
 ```

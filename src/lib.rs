@@ -195,6 +195,39 @@ fn pick_question(questions: &[QuestionItem], user_id: i64) -> Option<(usize, &Qu
     Some((idx, &questions[idx]))
 }
 
+#[derive(Deserialize)]
+struct WebhookUpdate {
+    chat_member: Option<ChatMemberUpdate>,
+    #[serde(flatten)]
+    update: Update,
+}
+
+#[derive(Deserialize)]
+struct ChatMemberUpdate {
+    chat: turingram::types::Chat,
+    date: i64,
+    old_chat_member: ChatMemberState,
+    new_chat_member: ChatMemberState,
+}
+
+#[derive(Deserialize)]
+struct ChatMemberState {
+    status: String,
+    #[serde(default)]
+    is_member: bool,
+    user: Value,
+}
+
+impl ChatMemberState {
+    fn is_in_chat(&self) -> bool {
+        match self.status.as_str() {
+            "creator" | "administrator" | "member" => true,
+            "restricted" => self.is_member,
+            _ => false,
+        }
+    }
+}
+
 #[event(fetch)]
 pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Result<Response> {
     if req.method() == Method::Get {
@@ -249,7 +282,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
     let bot = Client::new(Executor::new(), token.trim().to_string());
     let mut req = req;
 
-    let update: Update = match req.json().await {
+    let update: WebhookUpdate = match req.json().await {
         Ok(u) => u,
         Err(e) => {
             console_log!("JSON parse error: {:?}", e);
@@ -257,7 +290,43 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
         }
     };
 
-    match update.kind {
+    // Telegram can deliver both kinds for one admission. Use the configured
+    // source exclusively so a delayed service message cannot restart verification.
+    let join_via_membership = env
+        .var("JOIN_UPDATE_SOURCE")
+        .is_ok_and(|source| source.to_string() == "chat_member");
+    if let Some(change) = update.chat_member {
+        if join_via_membership
+            && monitored_groups.contains(&change.chat.id)
+            && !change.old_chat_member.is_in_chat()
+            && matches!(
+                change.new_chat_member.status.as_str(),
+                "member" | "restricted"
+            )
+            && change.new_chat_member.is_in_chat()
+        {
+            let admission = durable::MembershipJoin {
+                date: change.date,
+                update_id: update.update.id,
+            };
+            if let Err(e) = register_join(
+                change.chat.id,
+                0,
+                Some(admission),
+                &change.new_chat_member.user,
+                &bot_username,
+                &env,
+            )
+            .await
+            {
+                console_error!("chat_member registration error: {:?}", e);
+                return Response::error("Update processing failed", 503);
+            }
+        }
+        return Response::ok("OK");
+    }
+
+    match update.update.kind {
         UpdateKind::Message(msg) => {
             let chat_id = msg.chat.id;
             let from_id = msg.from.as_ref().map(|u| u.id);
@@ -279,7 +348,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
                         return Response::error("Update processing failed", 503);
                     }
                 }
-                MessageKind::Other(raw) => {
+                MessageKind::Other(raw) if !join_via_membership => {
                     if let Err(e) = handle_service_msg(
                         chat_id,
                         msg.id,
@@ -294,6 +363,7 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
                         return Response::error("Update processing failed", 503);
                     }
                 }
+                MessageKind::Other(_) => {}
             }
         }
         UpdateKind::CallbackQuery(query) => {
@@ -542,49 +612,54 @@ async fn handle_service_msg(
         return Ok(());
     };
     for member in new_members {
-        let Some(user_id) = member.get("id").and_then(|v| v.as_i64()) else {
-            continue;
-        };
-        if member
-            .get("is_bot")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let name = member
+        register_join(chat_id, join_id, None, member, bot_username, env).await?;
+    }
+    Ok(())
+}
+
+async fn register_join(
+    chat_id: i64,
+    join_id: u32,
+    membership_join: Option<durable::MembershipJoin>,
+    member: &Value,
+    bot_username: &str,
+    env: &Env,
+) -> Result<()> {
+    let Some(user_id) = member.get("id").and_then(Value::as_i64) else {
+        return Ok(());
+    };
+    if member.get("is_bot").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let display_name = match member.get("username").and_then(Value::as_str) {
+        Some(username) if !username.is_empty() => format!("@{username}"),
+        _ => member
             .get("first_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("User");
-        let username = member
-            .get("username")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let join = durable::JoinRequest {
-            chat_id,
-            user_id,
-            join_id,
-            display_name: if username.is_empty() {
-                name.to_string()
-            } else {
-                format!("@{}", username)
-            },
-            bot_username: bot_username.to_string(),
-        };
-        let mut init = RequestInit::new();
-        init.with_method(Method::Post)
-            .with_body(Some(serde_json::to_string(&join)?.into()));
-        let request = Request::new_with_init("https://do/join", &init)?;
-        let response = user_watch_stub(env, chat_id, user_id)
-            .await?
-            .fetch_with_request(request)
-            .await?;
-        if !(200..300).contains(&response.status_code()) {
-            anyhow::bail!(
-                "registration owner returned HTTP {}",
-                response.status_code()
-            );
-        }
+            .and_then(Value::as_str)
+            .unwrap_or("User")
+            .to_string(),
+    };
+    let join = durable::JoinRequest {
+        chat_id,
+        user_id,
+        join_id,
+        membership_join,
+        display_name,
+        bot_username: bot_username.to_string(),
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(serde_json::to_string(&join)?.into()));
+    let request = Request::new_with_init("https://do/join", &init)?;
+    let response = user_watch_stub(env, chat_id, user_id)
+        .await?
+        .fetch_with_request(request)
+        .await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!(
+            "registration owner returned HTTP {}",
+            response.status_code()
+        );
     }
     Ok(())
 }
