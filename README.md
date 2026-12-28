@@ -2,7 +2,7 @@
 
 A Telegram group verification bot built with Rust and [turingram](https://github.com/EAimTY/turingram), running on Cloudflare Workers.
 
-New members are restricted (suspended) upon joining and must answer 8 random non-repeating verification questions within 80 seconds (at least 6 correct) to gain full access. Failing verification or timing out results in a 1-week ban.
+New members are restricted (suspended) upon joining and must answer 8 random non-repeating verification questions within 80 seconds (at least 6 correct) to gain full access. Failing verification or timing out results in a 1-week ban. After passing verification, the bot optionally runs Cloudflare Workers AI anti-spam checks asynchronously on the new member's first N group messages (`text`, `caption`, and `edited_message`) while skipping existing members with zero AI overhead.
 
 ## Configuration
 
@@ -24,6 +24,29 @@ Set a secret:
 # Bash
 echo "-1001234567890" | npx wrangler secret put MONITORED_GROUPS
 ```
+
+### Anti-Spam Configuration (Cloudflare Workers AI in `wrangler.toml`)
+
+`wrangler.toml` binds Cloudflare Workers AI (`[ai] binding = "AI"`) and configures new-member anti-spam via `[vars]`. Only newly verified members are added to the observation window inside `UserWatchDO`; existing members and non-watched users incur zero AI calls. Checks execute asynchronously via `ctx.wait_until(...)` so Telegram webhooks always return `200 OK` promptly, and all AI/binding/parse failures **fail open**.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SPAM_CHECK_ENABLED` | `"true"` | Master toggle (`"true"` / `"false"`) for Workers AI anti-spam checks |
+| `SPAM_AI_MODEL` | `"@cf/meta/llama-3.1-8b-instruct-fp8-fast"` | Workers AI model name used for spam classification |
+| `SPAM_CHECK_MESSAGE_LIMIT` | `"5"` | Number of initial group messages (`text` / `caption`) inspected per newly verified member before automatic removal from the watch list |
+| `SPAM_WATCH_TTL_SECS` | `"604800"` | Watch window expiration TTL in seconds (default 7 days) |
+| `SPAM_ACTION` | `"delete"` | Action when a message is classified as spam with confidence `>= SPAM_CONFIDENCE_THRESHOLD` (case-insensitive; see options below) |
+| `SPAM_CONFIDENCE_THRESHOLD` | `"0.8"` | Minimum confidence (`0.0`–`1.0`) required to trigger `SPAM_ACTION` |
+| `SPAM_MUTE_DURATION_SECS` | `"86400"` | Mute duration in seconds for `mute` / `delete_and_restrict` (default 24 hours; valid range `60`–`31536000`) |
+| `SPAM_BAN_DURATION_SECS` | `"604800"` | Ban duration in seconds for `ban` / `delete_and_ban` (default 7 days; valid range `60`–`31536000`) |
+
+Supported `SPAM_ACTION` values (case-insensitive):
+- `log` — Shadow mode: log structured JSON verdicts only without deleting, muting, or banning (**recommended when first rolling out** to observe false-positive rate in Cloudflare Workers Observability Logs).
+- `delete` — Delete the spam message only (**default**).
+- `mute` (or `delete_and_restrict`) — Delete the spam message and restrict (mute) the user for `SPAM_MUTE_DURATION_SECS`.
+- `ban` (or `delete_and_ban`) — Delete the spam message and ban the user for `SPAM_BAN_DURATION_SECS`.
+
+If `SPAM_ACTION` is set to an unrecognized value, the bot logs a warning and falls back safely to `log`.
 
 ### Question Bank (`config.toml`)
 
@@ -87,10 +110,10 @@ For a new bot, set the Telegram webhook after deploying. When upgrading an exist
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -d "url=https://sphinx-bot.your-subdomain.workers.dev" \
   -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
-  --data-urlencode 'allowed_updates=["message","callback_query","chat_member"]'
+  --data-urlencode 'allowed_updates=["message","edited_message","callback_query","chat_member"]'
 ```
 
-The deployed Worker uses `chat_member` updates to detect when a human member joins a monitored group. Telegram only sends these updates to bots that are group administrators and explicitly subscribe to `chat_member`. The `message` and `callback_query` subscriptions deliver commands and answers. Installations without the `JOIN_UPDATE_SOURCE` binding continue using `message.new_chat_members`.
+The deployed Worker uses `chat_member` updates to detect when a human member joins a monitored group. Telegram only sends these updates to bots that are group administrators and explicitly subscribe to `chat_member`. The `message` and `callback_query` subscriptions deliver commands, group messages, and quiz answers, and adding `edited_message` (optional, recommended when anti-spam is enabled) lets the bot inspect watched new members who edit benign messages into ads. Installations without the `JOIN_UPDATE_SOURCE` binding continue using `message.new_chat_members`.
 
 POST requests with a missing or incorrect `X-Telegram-Bot-Api-Secret-Token` header receive HTTP 403. A missing or invalid Worker secret causes HTTP 500. GET is a public health check.
 
@@ -105,7 +128,7 @@ Add the bot as an administrator in your group with these permissions:
 
 - **Restrict members** (`can_restrict_members`)
 - **Manage tags** (`can_manage_tags`)
-- **Delete messages** (optional, for auto-delete of suspended user messages)
+- **Delete messages** (`can_delete_messages`, required for `SPAM_ACTION = "delete"` / `"mute"` / `"ban"` and welcome-message cleanup)
 
 ### Local Development
 
@@ -135,8 +158,11 @@ User joins group
   → user clicks → opens bot private chat via /start verify_{group_id}
   → bot draws 8 unique random questions from config.toml and edits the message in place per step
   → after all 8 answers within 80s:
-      • ≥ 6 correct → unrestrict + clear tag
+      • ≥ 6 correct → unrestrict + clear tag + start new-member spam watch (first N messages / TTL)
       • < 6 correct or 80s timeout → banned for 1 week
+  → for watched new members' first N group messages (text, caption, edited_message):
+      • background ctx.wait_until → Workers AI JSON verdict (fail-open on error)
+      • if spam & confidence ≥ threshold → execute SPAM_ACTION (log / delete / mute / ban)
 ```
 
 One Durable Object per group/member serializes registration, per-step quiz answers, and timeouts, and persists the chosen outcome before applying it. Failed initialization and alarm operations are retried every 30 seconds; pending verification keeps its original 80-second deadline. Temporary failures do not clear pending state or silently lift restrictions. Successful verification removes the member's individual restrictions so the group's default permissions apply.

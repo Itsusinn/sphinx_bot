@@ -69,6 +69,15 @@ pub(crate) struct SetQuizMsgRequest {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct SpamWatchConsumeRequest {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub message_id: u32,
+    pub is_edit: bool,
+    pub limit: u32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct AnswerRequest {
     pub chat_id: i64,
     pub user_id: i64,
@@ -147,6 +156,8 @@ pub(crate) struct Watch {
     pub(crate) quiz: Option<QuizSession>,
     #[serde(default)]
     pub(crate) timed_out: bool,
+    #[serde(default)]
+    pub(crate) spam_watch: Option<crate::spam::SpamWatchState>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -193,6 +204,7 @@ impl UserWatchDO {
             attempt: 0,
             quiz: None,
             timed_out: false,
+            spam_watch: None,
         }))
     }
 
@@ -291,6 +303,7 @@ impl UserWatchDO {
                     attempt: next_attempt,
                     quiz: None,
                     timed_out: false,
+                    spam_watch: None,
                 }
             }
         };
@@ -389,6 +402,12 @@ impl UserWatchDO {
                     .await
                     .map_err(api_error)?;
                 watch.decision = Decision::Verified;
+                let spam_cfg = crate::spam::SpamConfig::from_env(&self.env);
+                watch.spam_watch = crate::spam::SpamWatchState::new_if_applicable(
+                    spam_cfg.message_limit,
+                    spam_cfg.watch_ttl_secs,
+                    Date::now().as_millis(),
+                );
                 Resolution::Verified
             }
             Decision::Banning => {
@@ -741,6 +760,33 @@ impl UserWatchDO {
         Response::from_json(&self.apply(&bot, &mut watch).await?)
     }
 
+    async fn spam_watch_consume(&self, req: SpamWatchConsumeRequest) -> Result<Response> {
+        let Some(mut watch) = self.load().await? else {
+            return Response::from_json(&crate::spam::SpamWatchDecision::Skip {
+                reason: crate::spam::SpamWatchSkipReason::NotWatched,
+            });
+        };
+        if watch.chat_id != req.chat_id || watch.user_id != req.user_id {
+            return Response::error("watch target mismatch", 400);
+        }
+        if watch.decision != Decision::Verified {
+            return Response::from_json(&crate::spam::SpamWatchDecision::Skip {
+                reason: crate::spam::SpamWatchSkipReason::NotWatched,
+            });
+        }
+        let (decision, mutated) = crate::spam::consume_watch_slot(
+            &mut watch.spam_watch,
+            req.message_id,
+            req.is_edit,
+            req.limit,
+            Date::now().as_millis(),
+        );
+        if mutated {
+            self.save(&watch).await?;
+        }
+        Response::from_json(&decision)
+    }
+
     async fn alarm_attempt(&self) -> Result<Response> {
         let Some(mut watch) = self.load().await? else {
             return Response::ok("No target");
@@ -801,6 +847,7 @@ impl DurableObject for UserWatchDO {
             "/start_quiz" => self.start_quiz(req.json().await?).await,
             "/set_quiz_msg" => self.set_quiz_msg(req.json().await?).await,
             "/answer" => self.answer(req.json().await?).await,
+            "/spam_watch_consume" => self.spam_watch_consume(req.json().await?).await,
             "/resolve" => {
                 let parameter = |name| {
                     url.query_pairs()
@@ -866,6 +913,7 @@ mod tests {
         assert_eq!(watch.attempt, 0);
         assert_eq!(watch.quiz, None);
         assert!(!watch.timed_out);
+        assert_eq!(watch.spam_watch, None);
     }
 
     #[test]
@@ -874,6 +922,7 @@ mod tests {
         session.quiz_msg_id = Some(555);
         session.apply_advance(3, 2);
 
+        let spam_watch = crate::spam::SpamWatchState::new_if_applicable(5, 604_800, 1700000090000);
         let watch = Watch {
             chat_id: -1001,
             user_id: 2002,
@@ -893,6 +942,7 @@ mod tests {
             attempt: 2,
             quiz: Some(session.clone()),
             timed_out: false,
+            spam_watch: spam_watch.clone(),
         };
 
         let encoded = serde_json::to_string(&watch).expect("serialize");
@@ -901,5 +951,6 @@ mod tests {
         assert_eq!(decoded.quiz, Some(session));
         assert!(!decoded.timed_out);
         assert_eq!(decoded.deadline_ms, Some(1700000080000));
+        assert_eq!(decoded.spam_watch, spam_watch);
     }
 }

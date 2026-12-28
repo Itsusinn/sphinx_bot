@@ -50,6 +50,14 @@ export class UserWatchDO {
       }
       return new Response('Expired verification deadline seeded');
     }
+    if (action === '/audit-expire-spam-watch') {
+      const watch = await this.state.storage.get('watch');
+      if (watch?.spam_watch) {
+        watch.spam_watch.expires_at_ms = Date.now() - 1;
+        await this.state.storage.put('watch', watch);
+      }
+      return new Response('Expired spam watch TTL seeded');
+    }
     if (action === '/audit-alarm') {
       if (new URL(req.url).searchParams.get('due') === 'true') {
         // Simulate reaching the stored deadline without wall-clock sleeps.
@@ -87,7 +95,51 @@ export class MessageCleanup {
   }
   alarm() { return this.inner.alarm(); }
 }
-export default main;
+const pendingBackground = new Set();
+class Ai {
+  async run(model, input) {
+    const res = await fetch('https://ai.mock/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, input }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(text || \`AI mock HTTP \${res.status}\`);
+    }
+    return JSON.parse(text);
+  }
+}
+export default {
+  async fetch(req, env, ctx) {
+    if (new URL(req.url).pathname === '/__audit_drain') {
+      while (pendingBackground.size > 0) {
+        await Promise.allSettled([...pendingBackground]);
+      }
+      return new Response('Drained');
+    }
+    const aiInstance = new Ai();
+    const wrappedEnv = env.AUDIT_OMIT_AI === 'true'
+      ? env
+      : new Proxy(env, {
+          get(target, prop) {
+            if (prop === 'AI') return aiInstance;
+            return Reflect.get(target, prop, target);
+          },
+        });
+    const wrappedCtx = {
+      waitUntil(promise) {
+        const tracked = Promise.resolve(promise).finally(() => pendingBackground.delete(tracked));
+        pendingBackground.add(tracked);
+        ctx.waitUntil(tracked);
+      },
+      passThroughOnException() {
+        ctx.passThroughOnException();
+      },
+    };
+    return new main(wrappedCtx, wrappedEnv).fetch(req);
+  },
+};
 `);
 const secret = 'local-regression-secret';
 const group = -1001;
@@ -115,8 +167,12 @@ function parseAnswerData(data) {
 }
 
 async function fixture(t, overrides = {}) {
-  const calls = [], sent = [], members = new Map(), failures = new Map(), holds = [];
+  const calls = [], aiCalls = [], sent = [], members = new Map(), failures = new Map(), holds = [];
   const activeQuizMsg = new Map();
+  let aiHandler = async () => ({
+    status: 200,
+    body: { response: JSON.stringify({ is_spam: false, confidence: 0.05, reason: 'clean' }) },
+  });
   let sequence = 1000;
   const mf = new Miniflare({
     log: new Log(LogLevel.NONE), modules: true, scriptPath: path.join(build, 'audit.mjs'),
@@ -134,10 +190,22 @@ async function fixture(t, overrides = {}) {
       MESSAGE_CLEANUP: { className: 'MessageCleanup', useSQLite: true },
       USER_WATCH_DO: { className: 'UserWatchDO', useSQLite: true },
     },
-    // Every outbound request is intercepted. No real Telegram endpoint is contacted.
+    // Every outbound request is intercepted. No real Telegram or AI endpoint is contacted.
     outboundService: async req => {
-      assert.equal(new URL(req.url).hostname, 'api.telegram.org');
-      const method = new URL(req.url).pathname.split('/').pop();
+      const url = new URL(req.url);
+      if (url.hostname === 'ai.mock') {
+        const payload = await req.json();
+        aiCalls.push(payload);
+        const res = await aiHandler(payload, aiCalls.length);
+        if (res.status && res.status >= 400) {
+          return new Response(typeof res.body === 'string' ? res.body : JSON.stringify(res.body), {
+            status: res.status,
+          });
+        }
+        return json(res.body);
+      }
+      assert.equal(url.hostname, 'api.telegram.org');
+      const method = url.pathname.split('/').pop();
       const p = await req.json();
       calls.push({ method, p });
       const failure = failures.get(method);
@@ -190,8 +258,20 @@ async function fixture(t, overrides = {}) {
   const post = (update, headers = { 'X-Telegram-Bot-Api-Secret-Token': secret }) => mf.dispatchFetch('https://test.invalid/', {
     method: 'POST', headers, body: JSON.stringify(update),
   });
-  const message = (uid, text, cid = uid) => ({ update_id: ++sequence, message: {
-    message_id: ++sequence, date: 1, chat: chat(cid), from: user(uid), text,
+  const message = (uid, text, cid = uid, mid = ++sequence) => ({ update_id: ++sequence, message: {
+    message_id: mid, date: 1, chat: chat(cid), from: user(uid), text,
+  } });
+  const captionMessage = (uid, caption, cid = group, mid = ++sequence) => ({ update_id: ++sequence, message: {
+    message_id: mid, date: 1, chat: chat(cid), from: user(uid), photo: [{ file_id: 'photo_1' }], caption,
+  } });
+  const stickerMessage = (uid, cid = group, mid = ++sequence) => ({ update_id: ++sequence, message: {
+    message_id: mid, date: 1, chat: chat(cid), from: user(uid), sticker: { file_id: 'sticker_1' },
+  } });
+  const editedMessage = (uid, text, mid, cid = group) => ({ update_id: ++sequence, edited_message: {
+    message_id: mid, date: 1, edit_date: 2, chat: chat(cid), from: user(uid), text,
+  } });
+  const editedCaptionMessage = (uid, caption, mid, cid = group) => ({ update_id: ++sequence, edited_message: {
+    message_id: mid, date: 1, edit_date: 2, chat: chat(cid), from: user(uid), photo: [{ file_id: 'photo_1' }], caption,
   } });
   const joinUpdate = uid => ({ update_id: ++sequence, message: {
     message_id: ++sequence, date: 1, chat: chat(group), from: user(uid), new_chat_members: [user(uid)],
@@ -224,7 +304,13 @@ async function fixture(t, overrides = {}) {
     return ns.get(ns.idFromName(`watch_${group}_${uid}`));
   }
   const api = {
-    mf, calls, sent, members, activeQuizMsg, post, message, joinUpdate, memberUpdate,
+    mf, calls, aiCalls, sent, members, activeQuizMsg, post, message, captionMessage, stickerMessage,
+    editedMessage, editedCaptionMessage, joinUpdate, memberUpdate,
+    setAiHandler(fn) { aiHandler = fn; },
+    async drainBackground() {
+      const res = await mf.dispatchFetch('https://test.invalid/__audit_drain');
+      assert.equal(res.status, 200);
+    },
     async cleanup(message) {
       const ns = await mf.getDurableObjectNamespace('MESSAGE_CLEANUP');
       return ns.get(ns.idFromName(`${message.chat.id}:${message.message_id}`));
@@ -279,6 +365,7 @@ async function fixture(t, overrides = {}) {
     async restart(uid) { return (await watch(uid)).fetch('https://do/audit-restart'); },
     async expireBan(uid) { return (await watch(uid)).fetch('https://do/audit-expire-ban'); },
     async expireDeadline(uid) { return (await watch(uid)).fetch('https://do/audit-expire-deadline'); },
+    async expireSpamWatch(uid) { return (await watch(uid)).fetch('https://do/audit-expire-spam-watch'); },
     async seedLegacy(uid) {
       members.set(uid, { status: 'restricted', tag: 'suspending' });
       await (await watch(uid)).fetch('https://do/audit-legacy', {method:'POST', body:JSON.stringify({chat_id:group,user_id:uid,msg_id:100})});
@@ -718,4 +805,247 @@ test('long-delayed ban retry cannot accidentally request a permanent Telegram ba
   const ban = f.calls.filter(c => c.method === 'banChatMember' && c.p.user_id === uid).at(-1);
   const remaining = ban.p.until_date - Math.floor(Date.now() / 1000);
   assert(remaining > 6 * 24 * 3600 && remaining <= 7 * 24 * 3600 + 5);
+});
+
+test('spam check inspects only newly verified members first N messages, handles captions, skips old users/stickers/emojis/expired', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { SPAM_CHECK_MESSAGE_LIMIT: '3', SPAM_ACTION: 'delete' });
+
+  // Old member (never verified) sends blatant spam -> zero AI calls and zero deletions
+  assert.equal((await f.post(f.message(301, '加VX买币稳赚不赔', group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 0);
+
+  // Newly verified member
+  await f.join(302);
+  assert.equal((await f.completeQuiz(302, 8)).response.status, 200);
+
+  // Pure emoji and sticker messages do not call AI and do not consume quota
+  assert.equal((await f.post(f.message(302, '👍👍😂🎉', group))).status, 200);
+  assert.equal((await f.post(f.stickerMessage(302, group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 0);
+
+  // First 3 meaningful messages (text + caption + text) trigger AI
+  assert.equal((await f.post(f.message(302, '大家好，刚进群请多关照', group))).status, 200);
+  assert.equal((await f.post(f.captionMessage(302, '发一张截图请教一下', group))).status, 200);
+  assert.equal((await f.post(f.message(302, '谢谢大家解答', group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 3);
+  assert.equal(f.aiCalls[0].model, '@cf/meta/llama-3.1-8b-instruct-fp8-fast');
+  assert(f.aiCalls[1].input.messages[1].content.includes('message_caption'));
+
+  // 4th message exceeds limit -> skipped with zero AI calls and watch state removed
+  f.setAiHandler(async () => ({
+    body: { response: JSON.stringify({ is_spam: true, confidence: 0.99, reason: 'ad' }) },
+  }));
+  assert.equal((await f.post(f.message(302, '第四条消息就算像广告也不再查', group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 3);
+  assert.equal((await f.state(302)).values.watch.spam_watch ?? null, null);
+
+  // TTL-expired watch is skipped and cleared
+  await f.join(303);
+  assert.equal((await f.completeQuiz(303, 8)).response.status, 200);
+  await f.expireSpamWatch(303);
+  assert.equal((await f.post(f.message(303, 'TTL 过期后的消息', group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 3);
+  assert.equal((await f.state(303)).values.watch.spam_watch ?? null, null);
+});
+
+test('edited_message catches benign messages edited into spam including on the Nth message', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { SPAM_CHECK_MESSAGE_LIMIT: '2', SPAM_ACTION: 'delete' });
+  await f.join(304);
+  assert.equal((await f.completeQuiz(304, 8)).response.status, 200);
+
+  f.setAiHandler(async payload => {
+    const content = payload.input.messages[1].content;
+    const isSpam = content.includes('刷单') || content.includes('空投');
+    return {
+      body: {
+        response: JSON.stringify({
+          is_spam: isSpam,
+          confidence: isSpam ? 0.96 : 0.05,
+          reason: isSpam ? 'edited spam ad' : 'benign',
+        }),
+      },
+    };
+  });
+
+  const msg1 = f.message(304, '第一条正常消息', group);
+  const msg2 = f.captionMessage(304, '第二条正常图片说明', group);
+  assert.equal((await f.post(msg1)).status, 200);
+  assert.equal((await f.post(msg2)).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 2);
+  assert(!f.calls.some(c => c.method === 'deleteMessage' && c.p.message_id === msg2.message.message_id));
+
+  // Edit the 2nd message caption into spam
+  assert.equal((await f.post(f.editedCaptionMessage(304, '限时福利免费领空投加TG', msg2.message.message_id, group))).status, 200);
+  // Edit the 1st message text into spam
+  assert.equal((await f.post(f.editedMessage(304, '兼职刷单日结500加VX', msg1.message.message_id, group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 4);
+  assert(f.aiCalls[2].input.messages[1].content.includes('edited_caption'));
+  assert(f.aiCalls[3].input.messages[1].content.includes('edited_text'));
+  assert(f.calls.some(c => c.method === 'deleteMessage' && c.p.chat_id === group && c.p.message_id === msg2.message.message_id));
+  assert(f.calls.some(c => c.method === 'deleteMessage' && c.p.chat_id === group && c.p.message_id === msg1.message.message_id));
+});
+
+test('SPAM_ACTION modes log, delete, mute, and ban execute the expected Telegram APIs', { timeout: 15000 }, async t => {
+  const spamResponse = async () => ({
+    body: { response: JSON.stringify({ is_spam: true, confidence: 0.95, reason: 'crypto scam' }) },
+  });
+
+  // 1. log (shadow mode)
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'log' });
+    f.setAiHandler(spamResponse);
+    await f.join(311);
+    assert.equal((await f.completeQuiz(311, 8)).response.status, 200);
+    const beforeCalls = f.calls.length;
+    const msg = f.message(311, '买U加飞机号', group);
+    assert.equal((await f.post(msg)).status, 200);
+    await f.drainBackground();
+    assert.equal(f.aiCalls.length, 1);
+    assert.equal(f.calls.length, beforeCalls, 'log mode must not call any Telegram moderation API');
+  }
+
+  // 2. delete
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'delete' });
+    f.setAiHandler(spamResponse);
+    await f.join(312);
+    assert.equal((await f.completeQuiz(312, 8)).response.status, 200);
+    const beforeCalls = f.calls.length;
+    const msg = f.message(312, '买U加飞机号', group);
+    assert.equal((await f.post(msg)).status, 200);
+    await f.drainBackground();
+    const after = f.calls.slice(beforeCalls);
+    assert.deepEqual(after.map(c => c.method), ['deleteMessage']);
+    assert.equal(after[0].p.message_id, msg.message.message_id);
+  }
+
+  // 3. mute / delete_and_restrict
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'delete_and_restrict', SPAM_MUTE_DURATION_SECS: '7200' });
+    f.setAiHandler(spamResponse);
+    await f.join(313);
+    assert.equal((await f.completeQuiz(313, 8)).response.status, 200);
+    const beforeCalls = f.calls.length;
+    const msg = f.message(313, '买U加飞机号', group);
+    assert.equal((await f.post(msg)).status, 200);
+    await f.drainBackground();
+    const after = f.calls.slice(beforeCalls);
+    assert.deepEqual(after.map(c => c.method), ['deleteMessage', 'restrictChatMember']);
+    assert.equal(after[0].p.message_id, msg.message.message_id);
+    assert.equal(after[1].p.user_id, 313);
+    assert(Object.values(after[1].p.permissions).every(v => v === false));
+    const muteRemaining = after[1].p.until_date - Math.floor(Date.now() / 1000);
+    assert(muteRemaining > 7100 && muteRemaining <= 7210, `expected ~7200s mute, got ${muteRemaining}`);
+  }
+
+  // 4. ban / delete_and_ban
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'delete_and_ban', SPAM_BAN_DURATION_SECS: '604800' });
+    f.setAiHandler(spamResponse);
+    await f.join(314);
+    assert.equal((await f.completeQuiz(314, 8)).response.status, 200);
+    const beforeCalls = f.calls.length;
+    const msg = f.message(314, '买U加飞机号', group);
+    assert.equal((await f.post(msg)).status, 200);
+    await f.drainBackground();
+    const after = f.calls.slice(beforeCalls);
+    assert.deepEqual(after.map(c => c.method), ['deleteMessage', 'banChatMember']);
+    assert.equal(after[0].p.message_id, msg.message.message_id);
+    assert.equal(after[1].p.user_id, 314);
+    const banRemaining = after[1].p.until_date - Math.floor(Date.now() / 1000);
+    assert(banRemaining > 6 * 24 * 3600 && banRemaining <= 7 * 24 * 3600 + 10);
+  }
+});
+
+test('low confidence does not trigger action and SPAM_CHECK_ENABLED=false disables checks', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { SPAM_ACTION: 'ban', SPAM_CONFIDENCE_THRESHOLD: '0.85' });
+  await f.join(321);
+  assert.equal((await f.completeQuiz(321, 8)).response.status, 200);
+  const beforeCalls = f.calls.length;
+
+  f.setAiHandler(async () => ({
+    body: { response: JSON.stringify({ is_spam: true, confidence: 0.84, reason: 'borderline' }) },
+  }));
+  assert.equal((await f.post(f.message(321, '看起来有点像广告但置信度不够', group))).status, 200);
+  await f.drainBackground();
+  assert.equal(f.aiCalls.length, 1);
+  assert.equal(f.calls.length, beforeCalls, 'below-threshold verdict must not act');
+
+  // Disabled switch skips AI completely
+  const fDisabled = await fixture(t, { SPAM_CHECK_ENABLED: 'false', SPAM_ACTION: 'ban' });
+  fDisabled.setAiHandler(async () => ({
+    body: { response: JSON.stringify({ is_spam: true, confidence: 1.0, reason: 'spam' }) },
+  }));
+  await fDisabled.join(322);
+  assert.equal((await fDisabled.completeQuiz(322, 8)).response.status, 200);
+  assert.equal((await fDisabled.post(fDisabled.message(322, '广告消息', group))).status, 200);
+  await fDisabled.drainBackground();
+  assert.equal(fDisabled.aiCalls.length, 0);
+});
+
+test('AI errors, invalid outputs, and missing AI binding fail open while webhook stays non-blocking via wait_until', { timeout: 15000 }, async t => {
+  // 1. Missing AI binding fails open
+  {
+    const f = await fixture(t, { AUDIT_OMIT_AI: 'true', SPAM_ACTION: 'ban' });
+    await f.join(331);
+    assert.equal((await f.completeQuiz(331, 8)).response.status, 200);
+    const before = f.calls.length;
+    assert.equal((await f.post(f.message(331, '没有AI绑定时放行', group))).status, 200);
+    await f.drainBackground();
+    assert.equal(f.calls.length, before);
+  }
+
+  // 2. Workers AI error and malformed JSON output fail open
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'ban' });
+    await f.join(332);
+    assert.equal((await f.completeQuiz(332, 8)).response.status, 200);
+    const before = f.calls.length;
+
+    f.setAiHandler(async () => ({ status: 500, body: 'Workers AI quota exceeded' }));
+    assert.equal((await f.post(f.message(332, '触发AI报错的消息', group))).status, 200);
+    await f.drainBackground();
+
+    f.setAiHandler(async () => ({ body: { response: 'Sorry, I cannot classify this message.' } }));
+    assert.equal((await f.post(f.message(332, '触发非JSON输出的消息', group))).status, 200);
+    await f.drainBackground();
+    assert.equal(f.aiCalls.length, 2);
+    assert.equal(f.calls.length, before, 'AI failures and invalid JSON must fail open');
+  }
+
+  // 3. Non-blocking webhook via ctx.wait_until: 200 OK returns while AI is still running
+  {
+    const f = await fixture(t, { SPAM_ACTION: 'delete' });
+    await f.join(333);
+    assert.equal((await f.completeQuiz(333, 8)).response.status, 200);
+
+    const started = latch();
+    const release = latch();
+    t.after(() => release.resolve());
+    f.setAiHandler(async () => {
+      started.resolve();
+      await release.promise;
+      return {
+        body: { response: JSON.stringify({ is_spam: true, confidence: 0.99, reason: 'delayed ad' }) },
+      };
+    });
+
+    const msg = f.message(333, '测试异步不阻塞Webhook的广告', group);
+    const webhookRes = await f.post(msg);
+    assert.equal(webhookRes.status, 200);
+    await started.promise;
+    // Webhook already returned 200 OK while AI call is still pending!
+    assert(!f.calls.some(c => c.method === 'deleteMessage' && c.p.message_id === msg.message.message_id));
+
+    release.resolve();
+    await f.drainBackground();
+    assert(f.calls.some(c => c.method === 'deleteMessage' && c.p.message_id === msg.message.message_id));
+  }
 });

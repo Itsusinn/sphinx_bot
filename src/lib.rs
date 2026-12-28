@@ -12,6 +12,7 @@ mod auth_hub;
 mod durable;
 mod message_cleanup;
 mod quiz;
+mod spam;
 
 // Keep these alive for wasm-bindgen Durable Object exports
 #[allow(unused_imports)]
@@ -219,6 +220,7 @@ pub(crate) fn question_bank_len() -> usize {
 #[derive(Deserialize)]
 struct WebhookUpdate {
     chat_member: Option<ChatMemberUpdate>,
+    edited_message: Option<turingram::types::Message>,
     #[serde(flatten)]
     update: Update,
 }
@@ -249,8 +251,74 @@ impl ChatMemberState {
     }
 }
 
+fn extract_spam_candidate(
+    msg: &turingram::types::Message,
+    monitored_groups: &HashSet<i64>,
+    is_edit: bool,
+) -> Option<spam::SpamCheckCandidate> {
+    if !monitored_groups.contains(&msg.chat.id) {
+        return None;
+    }
+    let from = msg.from.as_ref()?;
+    if from.is_bot {
+        return None;
+    }
+    let (source, text) = match &msg.kind {
+        MessageKind::Text { text, .. } => {
+            if !is_edit && text.starts_with('/') {
+                return None;
+            }
+            if !spam::has_meaningful_text(text) {
+                return None;
+            }
+            let source = if is_edit {
+                spam::SpamMessageSource::EditedText
+            } else {
+                spam::SpamMessageSource::MessageText
+            };
+            (source, text.clone())
+        }
+        MessageKind::Other(raw) => {
+            let caption = raw.get("caption").and_then(Value::as_str)?;
+            if !spam::has_meaningful_text(caption) {
+                return None;
+            }
+            let source = if is_edit {
+                spam::SpamMessageSource::EditedCaption
+            } else {
+                spam::SpamMessageSource::MessageCaption
+            };
+            (source, caption.to_string())
+        }
+    };
+    Some(spam::SpamCheckCandidate {
+        chat_id: msg.chat.id,
+        user_id: from.id,
+        message_id: msg.id,
+        source,
+        text,
+    })
+}
+
+fn schedule_spam_check(
+    ctx: &worker::Context,
+    env: &Env,
+    token: &str,
+    candidate: spam::SpamCheckCandidate,
+) {
+    let cfg = spam::SpamConfig::from_env(env);
+    if !cfg.is_active() {
+        return;
+    }
+    let env_bg = env.clone();
+    let token_bg = token.trim().to_string();
+    ctx.wait_until(async move {
+        spam::process_group_message_background(env_bg, token_bg, cfg, candidate).await;
+    });
+}
+
 #[event(fetch)]
-pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Result<Response> {
+pub async fn main(req: Request, env: Env, ctx: worker::Context) -> worker::Result<Response> {
     if req.method() == Method::Get {
         return Response::ok("Sphinx bot worker is running");
     }
@@ -347,10 +415,18 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
         return Response::ok("OK");
     }
 
+    if let Some(edited) = update.edited_message {
+        if let Some(candidate) = extract_spam_candidate(&edited, &monitored_groups, true) {
+            schedule_spam_check(&ctx, &env, &token, candidate);
+        }
+        return Response::ok("OK");
+    }
+
     match update.update.kind {
         UpdateKind::Message(msg) => {
             let chat_id = msg.chat.id;
             let from_id = msg.from.as_ref().map(|u| u.id);
+            let spam_candidate = extract_spam_candidate(&msg, &monitored_groups, false);
 
             match msg.kind {
                 MessageKind::Text { text, .. } => {
@@ -385,6 +461,10 @@ pub async fn main(req: Request, env: Env, _ctx: worker::Context) -> worker::Resu
                     }
                 }
                 MessageKind::Other(_) => {}
+            }
+
+            if let Some(candidate) = spam_candidate {
+                schedule_spam_check(&ctx, &env, &token, candidate);
             }
         }
         UpdateKind::CallbackQuery(query) => {
@@ -605,7 +685,7 @@ async fn auth_get_pending(env: &Env, user_id: i64) -> anyhow::Result<Vec<i64>> {
 }
 
 /// Route all membership mutations through the user's Durable Object owner.
-async fn user_watch_stub(env: &Env, chat_id: i64, user_id: i64) -> Result<Stub> {
+pub(crate) async fn user_watch_stub(env: &Env, chat_id: i64, user_id: i64) -> Result<Stub> {
     Ok(env
         .durable_object("USER_WATCH_DO")?
         .id_from_name(&format!("watch_{}_{}", chat_id, user_id))?
@@ -1632,6 +1712,75 @@ mod tests {
                     q.options.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn webhook_update_and_spam_candidate_extraction_cover_text_caption_and_edits() {
+        let monitored: HashSet<i64> = [-1001].into_iter().collect();
+
+        // Group text message
+        let msg_update: WebhookUpdate = serde_json::from_str(
+            r#"{"update_id":1,"message":{"message_id":10,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"text":"买币加微信"}}"#,
+        )
+        .expect("parse text message");
+        let UpdateKind::Message(msg) = msg_update.update.kind else {
+            panic!("expected message");
+        };
+        let c = extract_spam_candidate(&msg, &monitored, false).expect("candidate");
+        assert_eq!(c.source, spam::SpamMessageSource::MessageText);
+        assert_eq!(c.text, "买币加微信");
+        assert_eq!(c.message_id, 10);
+
+        // Group photo with caption
+        let cap_update: WebhookUpdate = serde_json::from_str(
+            r#"{"update_id":2,"message":{"message_id":11,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"photo":[{"file_id":"x"}],"caption":"点击领福利"}}"#,
+        )
+        .expect("parse caption message");
+        let UpdateKind::Message(cap_msg) = cap_update.update.kind else {
+            panic!("expected message");
+        };
+        let c = extract_spam_candidate(&cap_msg, &monitored, false).expect("caption candidate");
+        assert_eq!(c.source, spam::SpamMessageSource::MessageCaption);
+        assert_eq!(c.text, "点击领福利");
+
+        // Edited text message
+        let edit_update: WebhookUpdate = serde_json::from_str(
+            r#"{"update_id":3,"edited_message":{"message_id":10,"date":1,"edit_date":2,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"text":"编辑后的广告"}}"#,
+        )
+        .expect("parse edited message");
+        let edited = edit_update.edited_message.expect("edited_message");
+        let c = extract_spam_candidate(&edited, &monitored, true).expect("edit candidate");
+        assert_eq!(c.source, spam::SpamMessageSource::EditedText);
+        assert_eq!(c.text, "编辑后的广告");
+
+        // Edited caption message
+        let edit_cap_update: WebhookUpdate = serde_json::from_str(
+            r#"{"update_id":4,"edited_message":{"message_id":11,"date":1,"edit_date":3,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"photo":[{"file_id":"x"}],"caption":"编辑后的广告图"}}"#,
+        )
+        .expect("parse edited caption");
+        let edited_cap = edit_cap_update.edited_message.expect("edited_message");
+        let c = extract_spam_candidate(&edited_cap, &monitored, true).expect("edit cap candidate");
+        assert_eq!(c.source, spam::SpamMessageSource::EditedCaption);
+        assert_eq!(c.text, "编辑后的广告图");
+
+        // Pure emoji, stickers, commands, bots, and unmonitored chats are skipped
+        let skip_payloads = [
+            r#"{"update_id":5,"message":{"message_id":12,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"text":"👍👍😂"}}"#,
+            r#"{"update_id":6,"message":{"message_id":13,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"sticker":{"file_id":"s"}}}"#,
+            r#"{"update_id":7,"message":{"message_id":14,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"text":"/help"}}"#,
+            r#"{"update_id":8,"message":{"message_id":15,"date":1,"chat":{"id":-1001,"type":"supergroup"},"from":{"id":42,"is_bot":true,"first_name":"Bot"},"text":"bot ad"}}"#,
+            r#"{"update_id":9,"message":{"message_id":16,"date":1,"chat":{"id":-9999,"type":"supergroup"},"from":{"id":42,"is_bot":false,"first_name":"Alice"},"text":"other group"}}"#,
+        ];
+        for payload in skip_payloads {
+            let u: WebhookUpdate = serde_json::from_str(payload).expect("parse skip");
+            let UpdateKind::Message(m) = u.update.kind else {
+                panic!("expected message");
+            };
+            assert!(
+                extract_spam_candidate(&m, &monitored, false).is_none(),
+                "expected None for {payload}"
+            );
         }
     }
 }
