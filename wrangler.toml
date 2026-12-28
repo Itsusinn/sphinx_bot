@@ -19,6 +19,10 @@ class_name = "UserWatchDO"
 name = "AUTH_HUB"
 class_name = "AuthHub"
 
+[[durable_objects.bindings]]
+name = "MESSAGE_CLEANUP"
+class_name = "MessageCleanup"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["UserWatchDO"]
@@ -27,6 +31,11 @@ new_sqlite_classes = ["UserWatchDO"]
 tag = "v2"
 new_sqlite_classes = ["AuthHub"]
 
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["MessageCleanup"]
+
 
 [observability]
-logs = { enabled = false, invocation_logs = false }
+logs = { enabled = true, head_sampling_rate = 1, invocation_logs = true, persist = true }
+

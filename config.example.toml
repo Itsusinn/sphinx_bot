@@ -22,3 +22,28 @@ correct = [3]
 text = "Which are programming languages?"
 options = ["Python", "HTML", "Rust", "CSS", "JavaScript"]
 correct = [0, 2, 4]
+
+[[question]]
+text = "What is the chemical symbol for water?"
+options = ["CO2", "H2O", "O2", "NaCl"]
+correct = [1]
+
+[[question]]
+text = "How many days are in a leap year?"
+options = ["364", "365", "366", "367"]
+correct = [2]
+
+[[question]]
+text = "Which continent is Japan located in?"
+options = ["Asia", "Europe", "Africa", "South America"]
+correct = [0]
+
+[[question]]
+text = "What is 7 multiplied by 6?"
+options = ["36", "40", "42", "48"]
+correct = [2]
+
+[[question]]
+text = "Which gas do plants primarily absorb from the atmosphere?"
+options = ["Nitrogen", "Oxygen", "Carbon dioxide", "Argon"]
+correct = [2]

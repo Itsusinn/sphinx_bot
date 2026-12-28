@@ -10,14 +10,23 @@ use turingram::types::{
 };
 mod auth_hub;
 mod durable;
+mod message_cleanup;
+mod quiz;
 
 // Keep these alive for wasm-bindgen Durable Object exports
 #[allow(unused_imports)]
 use auth_hub::AuthHub;
 #[allow(unused_imports)]
 use durable::UserWatchDO;
+#[allow(unused_imports)]
+use message_cleanup::MessageCleanup;
+use message_cleanup::send_message;
 
 use worker::*;
+
+fn alarm_at(deadline_ms: u64) -> ScheduledTime {
+    ScheduledTime::new(Date::new(DateInit::Millis(deadline_ms)).into())
+}
 
 #[derive(Debug, Serialize)]
 struct ChatPermissions {
@@ -144,7 +153,7 @@ impl turingram::methods::Method for UnbanChatMember {
     const NAME: &str = "unbanChatMember";
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct DeleteMessage {
     chat_id: i64,
     message_id: u32,
@@ -168,6 +177,22 @@ impl turingram::methods::Method for EditMessageReplyMarkup {
     const NAME: &str = "editMessageReplyMarkup";
 }
 
+#[derive(Debug, Serialize)]
+struct EditMessageText {
+    chat_id: i64,
+    message_id: u32,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parse_mode: Option<ParseMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<ReplyMarkup>,
+}
+
+impl turingram::methods::Method for EditMessageText {
+    type Response = Value;
+    const NAME: &str = "editMessageText";
+}
+
 #[derive(Deserialize)]
 struct QuestionItem {
     text: String,
@@ -187,12 +212,8 @@ fn load_questions() -> Vec<QuestionItem> {
     config.question
 }
 
-fn pick_question(questions: &[QuestionItem], user_id: i64) -> Option<(usize, &QuestionItem)> {
-    if questions.is_empty() {
-        return None;
-    }
-    let idx = (user_id as usize).wrapping_add(Date::now().as_millis() as usize) % questions.len();
-    Some((idx, &questions[idx]))
+pub(crate) fn question_bank_len() -> usize {
+    load_questions().len()
 }
 
 #[derive(Deserialize)]
@@ -400,9 +421,9 @@ async fn handle_text(
                 handle_start(bot, chat_id, env, payload, questions, bot_username).await?;
             }
             "/help" => {
-                bot.execute(SendMessage {
+                send_message(bot, env, SendMessage {
                         chat_id,
-                        text: "🤖 Sphinx Bot\n\n组内验证流程：\n• 加入群组后，点击验证按钮\n• 私聊 bot 输入 /verify 完成验证\n\n命令：\n/start — 开始\n/help — 帮助\n/chatid — 获取当前群组 ID\n/status — 查看验证状态"
+                        text: "🤖 Sphinx Bot\n\n组内验证流程：\n• 加入群组后，点击验证按钮\n• 在 80 秒内连续回答 8 道题（答对 ≥ 6 题通过）\n\n命令：\n/start — 开始\n/help — 帮助\n/chatid — 获取当前群组 ID\n/status — 查看验证状态"
                             .to_string(),
                         parse_mode: None,
                         entities: None,
@@ -412,18 +433,22 @@ async fn handle_text(
                     .await?;
             }
             "/verify" => handle_verify(bot, chat_id, env, bot_username).await?,
-            "/chatid" => handle_chatid(bot, chat_id).await?,
+            "/chatid" => handle_chatid(bot, chat_id, env).await?,
             "/status" => handle_status(bot, chat_id, env).await?,
             "/unban" => {
                 if chat_id > 0 {
-                    bot.execute(SendMessage {
-                        chat_id,
-                        text: "❌ 请在群组内使用此命令。".to_string(),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
+                    send_message(
+                        bot,
+                        env,
+                        SendMessage {
+                            chat_id,
+                            text: "❌ 请在群组内使用此命令。".to_string(),
+                            parse_mode: None,
+                            entities: None,
+                            reply_parameters: None,
+                            reply_markup: None,
+                        },
+                    )
                     .await?;
                     return Ok(());
                 }
@@ -448,14 +473,18 @@ async fn handle_text(
                 };
 
                 if !is_admin {
-                    bot.execute(SendMessage {
-                        chat_id,
-                        text: "❌ 只有管理员可以使用此命令。".to_string(),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
+                    send_message(
+                        bot,
+                        env,
+                        SendMessage {
+                            chat_id,
+                            text: "❌ 只有管理员可以使用此命令。".to_string(),
+                            parse_mode: None,
+                            entities: None,
+                            reply_parameters: None,
+                            reply_markup: None,
+                        },
+                    )
                     .await?;
                     return Ok(());
                 }
@@ -467,39 +496,51 @@ async fn handle_text(
                         only_if_banned: Some(true),
                     })
                     .await?;
-                    bot.execute(SendMessage {
-                        chat_id,
-                        text: format!(
-                            "✅ 已解除对用户 {} 的封禁。他们现在可以重新加入群组。",
-                            target_id
-                        ),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
+                    send_message(
+                        bot,
+                        env,
+                        SendMessage {
+                            chat_id,
+                            text: format!(
+                                "✅ 已解除对用户 {} 的封禁。他们现在可以重新加入群组。",
+                                target_id
+                            ),
+                            parse_mode: None,
+                            entities: None,
+                            reply_parameters: None,
+                            reply_markup: None,
+                        },
+                    )
                     .await?;
                 } else {
-                    bot.execute(SendMessage {
-                        chat_id,
-                        text: "⚠️ 请提供要解封的用户 ID，例如：/unban 123456789".to_string(),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
+                    send_message(
+                        bot,
+                        env,
+                        SendMessage {
+                            chat_id,
+                            text: "⚠️ 请提供要解封的用户 ID，例如：/unban 123456789".to_string(),
+                            parse_mode: None,
+                            entities: None,
+                            reply_parameters: None,
+                            reply_markup: None,
+                        },
+                    )
                     .await?;
                 }
             }
             _ => {
-                bot.execute(SendMessage {
-                    chat_id,
-                    text: format!("未知命令：{}\n发送 /help 查看可用命令", parts[0]),
-                    parse_mode: None,
-                    entities: None,
-                    reply_parameters: None,
-                    reply_markup: None,
-                })
+                send_message(
+                    bot,
+                    env,
+                    SendMessage {
+                        chat_id,
+                        text: format!("未知命令：{}\n发送 /help 查看可用命令", parts[0]),
+                        parse_mode: None,
+                        entities: None,
+                        reply_parameters: None,
+                        reply_markup: None,
+                    },
+                )
                 .await?;
             }
         }
@@ -593,6 +634,141 @@ async fn resolve_user_watch(
         );
     }
     Ok(response.json().await?)
+}
+
+async fn start_user_quiz(
+    env: &Env,
+    chat_id: i64,
+    user_id: i64,
+    bank_len: usize,
+) -> Result<durable::StartQuizOutcome> {
+    let payload = durable::StartQuizRequest {
+        chat_id,
+        user_id,
+        bank_len,
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(serde_json::to_string(&payload)?.into()));
+    let request = Request::new_with_init("https://do/start_quiz", &init)?;
+    let mut response = user_watch_stub(env, chat_id, user_id)
+        .await?
+        .fetch_with_request(request)
+        .await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!("quiz start owner returned HTTP {}", response.status_code());
+    }
+    Ok(response.json().await?)
+}
+
+async fn set_user_quiz_msg(
+    env: &Env,
+    chat_id: i64,
+    user_id: i64,
+    attempt: u32,
+    message_id: u32,
+) -> Result<()> {
+    let payload = durable::SetQuizMsgRequest {
+        chat_id,
+        user_id,
+        attempt,
+        message_id,
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(serde_json::to_string(&payload)?.into()));
+    let request = Request::new_with_init("https://do/set_quiz_msg", &init)?;
+    let response = user_watch_stub(env, chat_id, user_id)
+        .await?
+        .fetch_with_request(request)
+        .await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!(
+            "quiz message update returned HTTP {}",
+            response.status_code()
+        );
+    }
+    Ok(())
+}
+
+async fn submit_user_answer(
+    env: &Env,
+    payload: durable::AnswerRequest,
+) -> Result<durable::AnswerOutcome> {
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(serde_json::to_string(&payload)?.into()));
+    let request = Request::new_with_init("https://do/answer", &init)?;
+    let mut response = user_watch_stub(env, payload.chat_id, payload.user_id)
+        .await?
+        .fetch_with_request(request)
+        .await?;
+    if !(200..300).contains(&response.status_code()) {
+        anyhow::bail!("quiz answer owner returned HTTP {}", response.status_code());
+    }
+    Ok(response.json().await?)
+}
+
+fn build_question_keyboard(
+    group_id: i64,
+    attempt: u32,
+    step: usize,
+    q_idx: usize,
+    q: &QuestionItem,
+) -> ReplyMarkup {
+    let mut buttons: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+    for (i, opt) in q.options.iter().enumerate() {
+        buttons.push(vec![InlineKeyboardButton {
+            text: opt.clone(),
+            kind: InlineKeyboardButtonKind::CallbackData {
+                callback_data: quiz::format_answer_callback(group_id, attempt, step, q_idx, i),
+            },
+        }]);
+    }
+    ReplyMarkup::InlineKeyboard {
+        inline_keyboard: buttons,
+    }
+}
+
+async fn edit_or_send_quiz_message<F>(
+    bot: &Client<Executor>,
+    env: &Env,
+    chat_id: i64,
+    target_message_id: Option<u32>,
+    text: String,
+    make_markup: F,
+) -> Result<u32>
+where
+    F: Fn() -> Option<ReplyMarkup>,
+{
+    if let Some(message_id) = target_message_id
+        && bot
+            .execute(EditMessageText {
+                chat_id,
+                message_id,
+                text: text.clone(),
+                parse_mode: None,
+                reply_markup: make_markup(),
+            })
+            .await
+            .is_ok()
+    {
+        return Ok(message_id);
+    }
+    let sent = send_message(
+        bot,
+        env,
+        SendMessage {
+            chat_id,
+            text,
+            parse_mode: None,
+            entities: None,
+            reply_parameters: None,
+            reply_markup: make_markup(),
+        },
+    )
+    .await?;
+    Ok(sent.id)
 }
 
 /// The service-message ID identifies an admission attempt. Redelivering an old
@@ -706,23 +882,41 @@ async fn handle_callback(
     let user_id = query.from.id;
 
     //
-    // answer:{group_id}:{option_index} — answer to verification question
+    // answer:{group_id}:{attempt}:{step}:{q_idx}:{opt_idx} — answer to verification question
     //
     if parts[0] == "answer" {
-        if parts.len() != 4 {
+        let Some(parsed) = quiz::parse_answer_callback(data) else {
             return Ok(());
-        }
-        let group_id: i64 = match parts[1].parse() {
-            Ok(id) => id,
-            Err(_) => return Ok(()),
         };
-        let q_idx: usize = match parts[2].parse() {
-            Ok(i) => i,
-            Err(_) => return Ok(()),
-        };
-        let opt_idx: usize = match parts[3].parse() {
-            Ok(i) => i,
-            Err(_) => return Ok(()),
+        let (group_id, attempt, step, q_idx, opt_idx) = match parsed {
+            quiz::ParsedAnswerCallback::Quiz {
+                group_id,
+                attempt,
+                step,
+                q_idx,
+                opt_idx,
+            } => (group_id, attempt, step, q_idx, opt_idx),
+            quiz::ParsedAnswerCallback::Legacy { .. } => {
+                if let Some(msg) = &query.message {
+                    let _ = bot
+                        .execute(EditMessageReplyMarkup {
+                            chat_id: msg.chat.id,
+                            message_id: msg.id,
+                            reply_markup: None,
+                        })
+                        .await;
+                }
+                bot.execute(AnswerCallbackQuery {
+                    callback_query_id: query.id.clone(),
+                    text: Some(
+                        "⚠️ 验证规则已更新，请重新点击群内验证按钮或发送 /start 获取新题目。"
+                            .to_string(),
+                    ),
+                    show_alert: true,
+                })
+                .await?;
+                return Ok(());
+            }
         };
 
         let Some(q) = questions.get(q_idx) else {
@@ -731,77 +925,145 @@ async fn handle_callback(
         if opt_idx >= q.options.len() {
             return Ok(());
         }
-        let resolution =
-            resolve_user_watch(env, group_id, user_id, q.correct.contains(&opt_idx)).await?;
 
-        // Only consume the keyboard after the owner accepted the attempt.
-        if let Some(msg) = &query.message {
-            let _ = bot
-                .execute(EditMessageReplyMarkup {
-                    chat_id: msg.chat.id,
-                    message_id: msg.id,
-                    reply_markup: None,
-                })
-                .await;
-        }
-        if resolution == durable::Resolution::AlreadyResolved {
-            bot.execute(AnswerCallbackQuery {
-                callback_query_id: query.id.clone(),
-                text: Some("⚠️ 该验证已失效或你无需验证。".to_string()),
-                show_alert: true,
-            })
-            .await?;
-            return Ok(());
-        }
+        let outcome = submit_user_answer(
+            env,
+            durable::AnswerRequest {
+                chat_id: group_id,
+                user_id,
+                attempt,
+                step,
+                q_idx,
+                opt_idx,
+                correct: q.correct.contains(&opt_idx),
+            },
+        )
+        .await?;
 
-        if let Some(q) = questions.get(q_idx) {
-            if q.correct.contains(&opt_idx) {
+        let target_chat_id = query
+            .message
+            .as_ref()
+            .map(|msg| msg.chat.id)
+            .unwrap_or(user_id);
+        let target_msg_id = query.message.as_ref().map(|msg| msg.id);
+
+        match outcome {
+            durable::AnswerOutcome::NextQuestion {
+                attempt,
+                step: next_step,
+                total,
+                pass_threshold,
+                next_q_idx,
+                deadline_ms,
+                ..
+            } => {
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
-                    text: Some("✅ 回答正确！验证成功！".to_string()),
+                    text: Some(format!("已提交第 {}/{} 题，请继续下一题", next_step, total)),
+                    show_alert: false,
+                })
+                .await?;
+
+                if let Some(next_q) = questions.get(next_q_idx) {
+                    let remaining_secs =
+                        quiz::remaining_seconds(deadline_ms, Date::now().as_millis());
+                    let text = quiz::format_question_text(
+                        next_step,
+                        total,
+                        pass_threshold,
+                        remaining_secs,
+                        &next_q.text,
+                    );
+                    let updated_msg_id = edit_or_send_quiz_message(
+                        bot,
+                        env,
+                        target_chat_id,
+                        target_msg_id,
+                        text,
+                        || {
+                            Some(build_question_keyboard(
+                                group_id, attempt, next_step, next_q_idx, next_q,
+                            ))
+                        },
+                    )
+                    .await?;
+                    if target_msg_id != Some(updated_msg_id) {
+                        let _ =
+                            set_user_quiz_msg(env, group_id, user_id, attempt, updated_msg_id)
+                                .await;
+                    }
+                }
+            }
+            durable::AnswerOutcome::Verified {
+                correct_count,
+                total,
+                pass_threshold,
+            } => {
+                bot.execute(AnswerCallbackQuery {
+                    callback_query_id: query.id.clone(),
+                    text: Some(format!(
+                        "✅ 验证通过（答对 {}/{} 题）！欢迎入群！",
+                        correct_count, total
+                    )),
                     show_alert: true,
                 })
                 .await?;
-                bot.execute(SendMessage {
-                        chat_id: user_id,
-                        text: "✅ 回答正确！你的限制已被解除，欢迎加入群组！\n\nCorrect answer! You are now verified and unrestricted."
-                            .to_string(),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
-                    .await?;
-            } else {
+                let text = format!(
+                    "✅ 验证通过！共答对 {}/{} 题（通过门槛 ≥ {} 题）。\n你的限制已被解除，欢迎加入群组！\n\nVerification passed ({}/{}). You are now verified and unrestricted.",
+                    correct_count, total, pass_threshold, correct_count, total
+                );
+                let _ = edit_or_send_quiz_message(
+                    bot,
+                    env,
+                    target_chat_id,
+                    target_msg_id,
+                    text,
+                    || None,
+                )
+                .await?;
+            }
+            durable::AnswerOutcome::Banned {
+                correct_count,
+                total,
+                pass_threshold,
+            } => {
                 bot.execute(AnswerCallbackQuery {
                     callback_query_id: query.id.clone(),
-                    text: Some("❌ 回答错误，你已被移出群组，一周后可重新验证。".to_string()),
+                    text: Some(format!(
+                        "❌ 验证未通过（答对 {}/{} 题），你已被移出群组，一周后可重新验证。",
+                        correct_count, total
+                    )),
                     show_alert: true,
                 })
                 .await?;
-                bot.execute(SendMessage {
-                        chat_id: user_id,
-                        text: "回答错误，你已被移出群组，一周后可重新加入验证。\n\nWrong answer. You were removed from the group. You can rejoin and retry in one week."
-                            .to_string(),
-                        parse_mode: None,
-                        entities: None,
-                        reply_parameters: None,
-                        reply_markup: None,
-                    })
-                    .await?;
+                let text = format!(
+                    "❌ 验证未通过：共答对 {}/{} 题（需至少答对 {} 题）。\n你已被移出群组，一周后可重新加入验证。\n\nVerification failed ({}/{}, required ≥ {}). You were removed from the group and can rejoin in one week.",
+                    correct_count, total, pass_threshold, correct_count, total, pass_threshold
+                );
+                let _ = edit_or_send_quiz_message(
+                    bot,
+                    env,
+                    target_chat_id,
+                    target_msg_id,
+                    text,
+                    || None,
+                )
+                .await?;
 
-                // Notify group about the wrong answer, with an unban button
                 let unban_btn = InlineKeyboardButton {
                     text: format!("🔓 解封用户 {}", user_id),
                     kind: InlineKeyboardButtonKind::CallbackData {
                         callback_data: format!("unban:{}:{}", group_id, user_id),
                     },
                 };
-                bot.execute(SendMessage {
+                send_message(
+                    bot,
+                    env,
+                    SendMessage {
                         chat_id: group_id,
                         text: format!(
-                            "❌ 用户 <a href=\"tg://user?id={}\">{}</a> 验证回答错误，已被移出群组并封禁一周。",
-                            user_id, user_id
+                            "❌ 用户 <a href=\"tg://user?id={}\">{}</a> 验证未通过（答对 {}/{} 题，需 ≥ {} 题），已被移出群组并封禁一周。",
+                            user_id, user_id, correct_count, total, pass_threshold
                         ),
                         parse_mode: Some(ParseMode::Html),
                         entities: None,
@@ -809,8 +1071,110 @@ async fn handle_callback(
                         reply_markup: Some(ReplyMarkup::InlineKeyboard {
                             inline_keyboard: vec![vec![unban_btn]],
                         }),
-                    })
-                    .await?;
+                    },
+                )
+                .await?;
+            }
+            durable::AnswerOutcome::TimedOut => {
+                let timeout_secs = quiz::VERIFICATION_TIMEOUT_MS / 1000;
+                bot.execute(AnswerCallbackQuery {
+                    callback_query_id: query.id.clone(),
+                    text: Some(format!(
+                        "⏱ 验证已超时（超过 {} 秒），你已被移出群组。",
+                        timeout_secs
+                    )),
+                    show_alert: true,
+                })
+                .await?;
+                let text = format!(
+                    "⏱ 验证超时（已超过 {} 秒总时限），验证失败。\n你已被移出群组，一周后可重新加入验证。\n\nVerification timed out ({}s limit). You were removed from the group and can rejoin in one week.",
+                    timeout_secs, timeout_secs
+                );
+                let _ = edit_or_send_quiz_message(
+                    bot,
+                    env,
+                    target_chat_id,
+                    target_msg_id,
+                    text,
+                    || None,
+                )
+                .await?;
+
+                let unban_btn = InlineKeyboardButton {
+                    text: format!("🔓 解封用户 {}", user_id),
+                    kind: InlineKeyboardButtonKind::CallbackData {
+                        callback_data: format!("unban:{}:{}", group_id, user_id),
+                    },
+                };
+                send_message(
+                    bot,
+                    env,
+                    SendMessage {
+                        chat_id: group_id,
+                        text: format!(
+                            "⏱ 用户 <a href=\"tg://user?id={}\">{}</a> 验证超时（超过 {} 秒），已被移出群组并封禁一周。",
+                            user_id, user_id, timeout_secs
+                        ),
+                        parse_mode: Some(ParseMode::Html),
+                        entities: None,
+                        reply_parameters: None,
+                        reply_markup: Some(ReplyMarkup::InlineKeyboard {
+                            inline_keyboard: vec![vec![unban_btn]],
+                        }),
+                    },
+                )
+                .await?;
+            }
+            durable::AnswerOutcome::StaleStep {
+                current_step,
+                total,
+                current_quiz_msg_id,
+            } => {
+                // Only clear markup if the click came from an older message; never
+                // strip the active message that a winning concurrent click edited.
+                if let Some(msg) = &query.message
+                    && current_quiz_msg_id != Some(msg.id)
+                {
+                    let _ = bot
+                        .execute(EditMessageReplyMarkup {
+                            chat_id: msg.chat.id,
+                            message_id: msg.id,
+                            reply_markup: None,
+                        })
+                        .await;
+                }
+                let hint = if current_step < total {
+                    format!(
+                        "⚠️ 该题已提交或已过期，请继续作答第 {}/{} 题。",
+                        current_step + 1,
+                        total
+                    )
+                } else {
+                    "⚠️ 该题已提交，请稍候查看结果。".to_string()
+                };
+                bot.execute(AnswerCallbackQuery {
+                    callback_query_id: query.id.clone(),
+                    text: Some(hint),
+                    show_alert: false,
+                })
+                .await?;
+            }
+            durable::AnswerOutcome::AlreadyResolved => {
+                if let Some(msg) = &query.message {
+                    let _ = bot
+                        .execute(EditMessageReplyMarkup {
+                            chat_id: msg.chat.id,
+                            message_id: msg.id,
+                            reply_markup: None,
+                        })
+                        .await;
+                }
+                bot.execute(AnswerCallbackQuery {
+                    callback_query_id: query.id.clone(),
+                    text: Some("⚠️ 该验证已失效或你无需验证。".to_string()),
+                    show_alert: true,
+                })
+                .await?;
             }
         }
         return Ok(());
@@ -871,17 +1235,21 @@ async fn handle_callback(
         })
         .await?;
 
-        bot.execute(SendMessage {
-            chat_id: group_id,
-            text: format!(
-                "✅ 管理员已解除对用户 <a href=\"tg://user?id={}\">{}</a> 的封禁。",
-                target_id, target_id
-            ),
-            parse_mode: Some(ParseMode::Html),
-            entities: None,
-            reply_parameters: None,
-            reply_markup: None,
-        })
+        send_message(
+            bot,
+            env,
+            SendMessage {
+                chat_id: group_id,
+                text: format!(
+                    "✅ 管理员已解除对用户 <a href=\"tg://user?id={}\">{}</a> 的封禁。",
+                    target_id, target_id
+                ),
+                parse_mode: Some(ParseMode::Html),
+                entities: None,
+                reply_parameters: None,
+                reply_markup: None,
+            },
+        )
         .await?;
 
         return Ok(());
@@ -923,21 +1291,25 @@ async fn handle_start(
         }
 
         if !is_member {
-            bot.execute(SendMessage {
-                chat_id,
-                text: "⏳ 没有待处理的验证请求。\n\n请先加入群组，然后重新点击验证按钮。"
-                    .to_string(),
-                parse_mode: None,
-                entities: None,
-                reply_parameters: None,
-                reply_markup: None,
-            })
+            send_message(
+                bot,
+                env,
+                SendMessage {
+                    chat_id,
+                    text: "⏳ 没有待处理的验证请求。\n\n请先加入群组，然后重新点击验证按钮。"
+                        .to_string(),
+                    parse_mode: None,
+                    entities: None,
+                    reply_parameters: None,
+                    reply_markup: None,
+                },
+            )
             .await?;
             return Ok(());
         }
 
         if !needs_verify {
-            bot.execute(SendMessage {
+            send_message(bot, env, SendMessage {
                             chat_id,
                             text: "✅ 你已完成验证或无需验证。\n\nYou do not need verification or have already been verified."
                                 .to_string(),
@@ -950,39 +1322,14 @@ async fn handle_start(
             return Ok(());
         }
 
-        if let Some((q_idx, q)) = pick_question(questions, chat_id) {
-            // Send verification question
-            let mut buttons: Vec<Vec<InlineKeyboardButton>> = Vec::new();
-            for (i, opt) in q.options.iter().enumerate() {
-                buttons.push(vec![InlineKeyboardButton {
-                    text: opt.clone(),
-                    kind: InlineKeyboardButtonKind::CallbackData {
-                        callback_data: format!("answer:{}:{}:{}", group_id, q_idx, i),
-                    },
-                }]);
-            }
-            bot.execute(SendMessage {
-                chat_id,
-                text: format!(
-                    "请回答以下问题以完成验证：\n\n{}\n\nPlease answer to complete verification:",
-                    q.text
-                ),
-                parse_mode: None,
-                entities: None,
-                reply_parameters: None,
-                reply_markup: Some(ReplyMarkup::InlineKeyboard {
-                    inline_keyboard: buttons,
-                }),
-            })
-            .await?;
-        } else {
+        if questions.is_empty() {
             // Even an empty question bank must use the same serialized owner.
             if resolve_user_watch(env, group_id, chat_id, true).await?
                 != durable::Resolution::Verified
             {
                 return Ok(());
             }
-            bot.execute(SendMessage {
+            send_message(bot, env, SendMessage {
                             chat_id,
                             text: "✅ 验证成功！你已在群组中完成身份验证。\n\nVerification successful! You are now verified in the group."
                                 .to_string(),
@@ -992,6 +1339,92 @@ async fn handle_start(
                             reply_markup: None,
                         })
                         .await?;
+            return Ok(());
+        }
+
+        match start_user_quiz(env, group_id, chat_id, questions.len()).await? {
+            durable::StartQuizOutcome::Active {
+                attempt,
+                step,
+                total,
+                pass_threshold,
+                q_idx,
+                deadline_ms,
+                previous_msg_id,
+                ..
+            } => {
+                if let Some(old_msg_id) = previous_msg_id {
+                    let _ = bot
+                        .execute(EditMessageReplyMarkup {
+                            chat_id,
+                            message_id: old_msg_id,
+                            reply_markup: None,
+                        })
+                        .await;
+                }
+                if let Some(q) = questions.get(q_idx) {
+                    let remaining_secs =
+                        quiz::remaining_seconds(deadline_ms, Date::now().as_millis());
+                    let text = quiz::format_question_text(
+                        step,
+                        total,
+                        pass_threshold,
+                        remaining_secs,
+                        &q.text,
+                    );
+                    let sent = send_message(
+                        bot,
+                        env,
+                        SendMessage {
+                            chat_id,
+                            text,
+                            parse_mode: None,
+                            entities: None,
+                            reply_parameters: None,
+                            reply_markup: Some(build_question_keyboard(
+                                group_id, attempt, step, q_idx, q,
+                            )),
+                        },
+                    )
+                    .await?;
+                    let _ = set_user_quiz_msg(env, group_id, chat_id, attempt, sent.id).await;
+                }
+            }
+            durable::StartQuizOutcome::TimedOut => {
+                let timeout_secs = quiz::VERIFICATION_TIMEOUT_MS / 1000;
+                send_message(
+                    bot,
+                    env,
+                    SendMessage {
+                        chat_id,
+                        text: format!(
+                            "⏱ 验证已超时（超过 {} 秒），你已被移出群组，一周后可重新加入验证。\n\nVerification timed out ({}s limit). You were removed from the group.",
+                            timeout_secs, timeout_secs
+                        ),
+                        parse_mode: None,
+                        entities: None,
+                        reply_parameters: None,
+                        reply_markup: None,
+                    },
+                )
+                .await?;
+            }
+            durable::StartQuizOutcome::NotPending => {
+                send_message(
+                    bot,
+                    env,
+                    SendMessage {
+                        chat_id,
+                        text: "✅ 你已完成验证或无需验证。\n\nYou do not need verification or have already been verified."
+                            .to_string(),
+                        parse_mode: None,
+                        entities: None,
+                        reply_parameters: None,
+                        reply_markup: None,
+                    },
+                )
+                .await?;
+            }
         }
         return Ok(());
     }
@@ -1000,7 +1433,7 @@ async fn handle_start(
     let pending_groups = auth_get_pending(env, chat_id).await.unwrap_or_default();
 
     if pending_groups.is_empty() {
-        bot.execute(SendMessage {
+        send_message(bot, env, SendMessage {
                 chat_id,
                 text: "👋 你好！我是 Sphinx Bot。\n\n如果你刚刚加入了某个受监控的群组，请点击群组内的验证按钮，然后在此私聊中完成验证。\n\n发送 /help 查看帮助。"
                     .to_string(),
@@ -1028,20 +1461,24 @@ async fn handle_start(
         inline_keyboard: buttons,
     };
 
-    bot.execute(SendMessage {
-        chat_id,
-        text: "👋 你好！检测到你有待验证的请求，请选择要验证的群组：".to_string(),
-        parse_mode: None,
-        entities: None,
-        reply_parameters: None,
-        reply_markup: Some(markup),
-    })
+    send_message(
+        bot,
+        env,
+        SendMessage {
+            chat_id,
+            text: "👋 你好！检测到你有待验证的请求，请选择要验证的群组：".to_string(),
+            parse_mode: None,
+            entities: None,
+            reply_parameters: None,
+            reply_markup: Some(markup),
+        },
+    )
     .await?;
     Ok(())
 }
 
 /// /chatid — get current chat ID.
-async fn handle_chatid(bot: &Client<Executor>, chat_id: i64) -> Result<()> {
+async fn handle_chatid(bot: &Client<Executor>, chat_id: i64, env: &Env) -> Result<()> {
     let text = if chat_id < 0 {
         format!(
             "📋 当前群组 ID：{}\n\n提示：该 ID 可用于 MONITORED_GROUPS 配置。",
@@ -1050,14 +1487,18 @@ async fn handle_chatid(bot: &Client<Executor>, chat_id: i64) -> Result<()> {
     } else {
         format!("📋 当前会话 ID：{}", chat_id)
     };
-    bot.execute(SendMessage {
-        chat_id,
-        text,
-        parse_mode: None,
-        entities: None,
-        reply_parameters: None,
-        reply_markup: None,
-    })
+    send_message(
+        bot,
+        env,
+        SendMessage {
+            chat_id,
+            text,
+            parse_mode: None,
+            entities: None,
+            reply_parameters: None,
+            reply_markup: None,
+        },
+    )
     .await?;
     Ok(())
 }
@@ -1073,15 +1514,19 @@ async fn handle_verify(
     let pending_groups = auth_get_pending(env, chat_id).await.unwrap_or_default();
 
     if pending_groups.is_empty() {
-        bot.execute(SendMessage {
-            chat_id,
-            text: "📭 没有待处理的验证请求。\n\n如果你刚加入群组，请点击群组内的验证按钮。"
-                .to_string(),
-            parse_mode: None,
-            entities: None,
-            reply_parameters: None,
-            reply_markup: None,
-        })
+        send_message(
+            bot,
+            env,
+            SendMessage {
+                chat_id,
+                text: "📭 没有待处理的验证请求。\n\n如果你刚加入群组，请点击群组内的验证按钮。"
+                    .to_string(),
+                parse_mode: None,
+                entities: None,
+                reply_parameters: None,
+                reply_markup: None,
+            },
+        )
         .await?;
         return Ok(());
     }
@@ -1096,16 +1541,20 @@ async fn handle_verify(
         }]);
     }
 
-    bot.execute(SendMessage {
-        chat_id,
-        text: "你有待处理的验证请求，请点击下方按钮进行验证：".to_string(),
-        parse_mode: None,
-        entities: None,
-        reply_parameters: None,
-        reply_markup: Some(ReplyMarkup::InlineKeyboard {
-            inline_keyboard: buttons,
-        }),
-    })
+    send_message(
+        bot,
+        env,
+        SendMessage {
+            chat_id,
+            text: "你有待处理的验证请求，请点击下方按钮进行验证：".to_string(),
+            parse_mode: None,
+            entities: None,
+            reply_parameters: None,
+            reply_markup: Some(ReplyMarkup::InlineKeyboard {
+                inline_keyboard: buttons,
+            }),
+        },
+    )
     .await?;
     Ok(())
 }
@@ -1116,14 +1565,18 @@ async fn handle_status(bot: &Client<Executor>, chat_id: i64, env: &Env) -> Resul
     let pending_groups = auth_get_pending(env, chat_id).await.unwrap_or_default();
 
     if pending_groups.is_empty() {
-        bot.execute(SendMessage {
-            chat_id,
-            text: "📭 没有相关验证记录。".to_string(),
-            parse_mode: None,
-            entities: None,
-            reply_parameters: None,
-            reply_markup: None,
-        })
+        send_message(
+            bot,
+            env,
+            SendMessage {
+                chat_id,
+                text: "📭 没有相关验证记录。".to_string(),
+                parse_mode: None,
+                entities: None,
+                reply_parameters: None,
+                reply_markup: None,
+            },
+        )
         .await?;
         return Ok(());
     }
@@ -1133,14 +1586,52 @@ async fn handle_status(bot: &Client<Executor>, chat_id: i64, env: &Env) -> Resul
         lines.push(format!("  • 群组 {} → ⏳ 待验证", gid));
     }
 
-    bot.execute(SendMessage {
-        chat_id,
-        text: lines.join("\n"),
-        parse_mode: None,
-        entities: None,
-        reply_parameters: None,
-        reply_markup: None,
-    })
+    send_message(
+        bot,
+        env,
+        SendMessage {
+            chat_id,
+            text: lines.join("\n"),
+            parse_mode: None,
+            entities: None,
+            reply_parameters: None,
+            reply_markup: None,
+        },
+    )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_question_bank_is_valid_and_supports_8_question_quiz() {
+        let questions = load_questions();
+        assert!(
+            questions.len() >= quiz::QUIZ_QUESTION_COUNT,
+            "expected at least {} questions in config.toml, got {}",
+            quiz::QUIZ_QUESTION_COUNT,
+            questions.len()
+        );
+        for (i, q) in questions.iter().enumerate() {
+            assert!(!q.text.trim().is_empty(), "question {i} has empty text");
+            assert!(
+                q.options.len() >= 2,
+                "question {i} should have at least 2 options"
+            );
+            assert!(
+                !q.correct.is_empty(),
+                "question {i} must have at least one correct option"
+            );
+            for &idx in &q.correct {
+                assert!(
+                    idx < q.options.len(),
+                    "question {i} correct index {idx} out of bounds for {} options",
+                    q.options.len()
+                );
+            }
+        }
+    }
 }

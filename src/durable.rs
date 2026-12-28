@@ -8,9 +8,13 @@ use turingram::methods::SendMessage;
 use turingram::types::{InlineKeyboardButton, InlineKeyboardButtonKind, ReplyMarkup};
 use worker::*;
 
+use crate::quiz::{
+    QUIZ_QUESTION_COUNT, QuizSession, QuizStepEffect, VERIFICATION_TIMEOUT_MS, is_expired,
+    pass_threshold_for,
+};
 use crate::{
     BanChatMember, ChatPermissions, DeleteMessage, GetChatMember, RestrictChatMember,
-    SetChatMemberTag,
+    SetChatMemberTag, alarm_at, send_message,
 };
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -33,8 +37,81 @@ pub(crate) struct JoinRequest {
     pub bot_username: String,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
-enum Decision {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct StartQuizRequest {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub bank_len: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum StartQuizOutcome {
+    Active {
+        attempt: u32,
+        step: usize,
+        total: usize,
+        pass_threshold: usize,
+        q_idx: usize,
+        correct_count: usize,
+        deadline_ms: Option<u64>,
+        previous_msg_id: Option<u32>,
+    },
+    TimedOut,
+    NotPending,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct SetQuizMsgRequest {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub attempt: u32,
+    pub message_id: u32,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct AnswerRequest {
+    pub chat_id: i64,
+    pub user_id: i64,
+    pub attempt: u32,
+    pub step: usize,
+    pub q_idx: usize,
+    pub opt_idx: usize,
+    pub correct: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum AnswerOutcome {
+    NextQuestion {
+        attempt: u32,
+        step: usize,
+        total: usize,
+        pass_threshold: usize,
+        next_q_idx: usize,
+        correct_count: usize,
+        answered_correct: bool,
+        deadline_ms: Option<u64>,
+    },
+    Verified {
+        correct_count: usize,
+        total: usize,
+        pass_threshold: usize,
+    },
+    Banned {
+        correct_count: usize,
+        total: usize,
+        pass_threshold: usize,
+    },
+    TimedOut,
+    StaleStep {
+        current_step: usize,
+        total: usize,
+        current_quiz_msg_id: Option<u32>,
+    },
+    AlreadyResolved,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Decision {
     Initializing,
     Pending,
     Verifying,
@@ -45,25 +122,31 @@ enum Decision {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Watch {
-    chat_id: i64,
-    user_id: i64,
-    join_id: u32,
+pub(crate) struct Watch {
+    pub(crate) chat_id: i64,
+    pub(crate) user_id: i64,
+    pub(crate) join_id: u32,
     #[serde(default)]
-    membership_join: Option<MembershipJoin>,
-    msg_id: u32,
-    decision: Decision,
-    ban_until: u64,
+    pub(crate) membership_join: Option<MembershipJoin>,
+    pub(crate) msg_id: u32,
+    pub(crate) decision: Decision,
+    pub(crate) ban_until: u64,
     #[serde(default)]
-    join: Option<JoinRequest>,
+    pub(crate) join: Option<JoinRequest>,
     #[serde(default)]
-    pending_registered: bool,
+    pub(crate) pending_registered: bool,
     #[serde(default)]
-    restricted: bool,
+    pub(crate) restricted: bool,
     #[serde(default)]
-    tagged: bool,
+    pub(crate) tagged: bool,
     #[serde(default)]
-    deadline_ms: Option<u64>,
+    pub(crate) deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) attempt: u32,
+    #[serde(default)]
+    pub(crate) quiz: Option<QuizSession>,
+    #[serde(default)]
+    pub(crate) timed_out: bool,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -107,6 +190,9 @@ impl UserWatchDO {
             restricted: false,
             tagged: false,
             deadline_ms: None,
+            attempt: 0,
+            quiz: None,
+            timed_out: false,
         }))
     }
 
@@ -123,6 +209,17 @@ impl UserWatchDO {
                 .trim()
                 .to_string(),
         ))
+    }
+
+    fn quiz_seed(watch: &Watch, now_ms: u64) -> u64 {
+        let random_bits = worker::js_sys::Math::random().to_bits();
+        now_ms
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ random_bits.rotate_left(17)
+            ^ (watch.user_id as u64).rotate_left(7)
+            ^ (watch.chat_id as u64).rotate_right(13)
+            ^ ((watch.join_id as u64) << 32)
+            ^ (watch.attempt as u64)
     }
 
     async fn cleanup(&self, bot: &Client<Executor>, watch: &Watch) -> Result<()> {
@@ -168,26 +265,34 @@ impl UserWatchDO {
                 }
                 watch
             }
-            (_, previous) => Watch {
-                chat_id: join.chat_id,
-                user_id: join.user_id,
-                join_id: if join.membership_join.is_some() {
-                    previous.as_ref().map_or(0, |watch| watch.join_id)
-                } else {
-                    join.join_id
-                },
-                membership_join: join
-                    .membership_join
-                    .or_else(|| previous.and_then(|watch| watch.membership_join)),
-                msg_id: 0,
-                decision: Decision::Initializing,
-                ban_until: 0,
-                join: None,
-                pending_registered: false,
-                restricted: false,
-                tagged: false,
-                deadline_ms: None,
-            },
+            (_, previous) => {
+                let next_attempt = previous
+                    .as_ref()
+                    .map_or(1, |watch| watch.attempt.wrapping_add(1).max(1));
+                Watch {
+                    chat_id: join.chat_id,
+                    user_id: join.user_id,
+                    join_id: if join.membership_join.is_some() {
+                        previous.as_ref().map_or(0, |watch| watch.join_id)
+                    } else {
+                        join.join_id
+                    },
+                    membership_join: join
+                        .membership_join
+                        .or_else(|| previous.and_then(|watch| watch.membership_join)),
+                    msg_id: 0,
+                    decision: Decision::Initializing,
+                    ban_until: 0,
+                    join: None,
+                    pending_registered: false,
+                    restricted: false,
+                    tagged: false,
+                    deadline_ms: None,
+                    attempt: next_attempt,
+                    quiz: None,
+                    timed_out: false,
+                }
+            }
         };
         // Keep everything needed for recovery without another webhook delivery.
         watch.join = Some(join);
@@ -218,7 +323,7 @@ impl UserWatchDO {
                 user_id: watch.user_id,
                 permissions: ChatPermissions::all(false),
                 // A failed setup must not silently grant access after one hour.
-                // The two-minute verification alarm owns resolution of this ban.
+                // The 80-second verification alarm owns resolution of this ban.
                 until_date: None,
                 use_independent_chat_permissions: None,
             })
@@ -239,9 +344,23 @@ impl UserWatchDO {
             self.save(watch).await?;
         }
         if watch.msg_id == 0 {
-            let message = bot.execute(SendMessage {
+            let total = crate::question_bank_len().min(QUIZ_QUESTION_COUNT);
+            let threshold = pass_threshold_for(total);
+            let timeout_secs = VERIFICATION_TIMEOUT_MS / 1000;
+            let welcome_text = if total > 0 {
+                format!(
+                    "👋 欢迎 {} 加入群组！\n\n请在 {} 秒内点击下方按钮完成验证（连续回答 {} 道题，答对 {} 道及以上通过）。\nWelcome! Please verify within {}s ({} questions, pass ≥ {}).",
+                    join.display_name, timeout_secs, total, threshold, timeout_secs, total, threshold
+                )
+            } else {
+                format!(
+                    "👋 欢迎 {} 加入群组！\n\n请点击下方按钮进行身份验证。\nWelcome! Please verify your identity.",
+                    join.display_name
+                )
+            };
+            let message = send_message(&bot, &self.env, SendMessage {
                 chat_id: watch.chat_id,
-                text: format!("👋 欢迎 {} 加入群组！\n\n请点击下方按钮进行身份验证。\nWelcome! Please verify your identity.", join.display_name),
+                text: welcome_text,
                 parse_mode: None, entities: None, reply_parameters: None,
                 reply_markup: Some(ReplyMarkup::InlineKeyboard { inline_keyboard: vec![vec![InlineKeyboardButton {
                     text: "🔐 验证身份".to_string(),
@@ -253,9 +372,9 @@ impl UserWatchDO {
         }
         let deadline = *watch
             .deadline_ms
-            .get_or_insert_with(|| Date::now().as_millis() + 120_000);
+            .get_or_insert_with(|| Date::now().as_millis() + VERIFICATION_TIMEOUT_MS);
         self.save(watch).await?;
-        self.state.storage().set_alarm(deadline as i64).await?;
+        self.state.storage().set_alarm(alarm_at(deadline)).await?;
         watch.decision = Decision::Pending;
         self.save(watch).await
     }
@@ -302,6 +421,290 @@ impl UserWatchDO {
         Ok(resolution)
     }
 
+    async fn ensure_suspending(
+        &self,
+        bot: &Client<Executor>,
+        watch: &mut Watch,
+    ) -> Result<bool> {
+        let member = bot
+            .execute(GetChatMember {
+                chat_id: watch.chat_id,
+                user_id: watch.user_id,
+            })
+            .await
+            .map_err(api_error)?;
+        if member.get("tag").and_then(|v| v.as_str()) != Some("suspending") {
+            watch.decision = Decision::Inactive;
+            self.save(watch).await?;
+            self.cleanup(bot, watch).await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn timeout_pending(
+        &self,
+        bot: &Client<Executor>,
+        watch: &mut Watch,
+        now_ms: u64,
+    ) -> Result<bool> {
+        if !self.ensure_suspending(bot, watch).await? {
+            return Ok(false);
+        }
+        watch.decision = Decision::Banning;
+        watch.timed_out = true;
+        watch.ban_until = now_ms / 1000 + 7 * 24 * 3600;
+        self.save(watch).await?;
+        self.apply(bot, watch).await?;
+        Ok(true)
+    }
+
+    async fn start_quiz(&self, req: StartQuizRequest) -> Result<Response> {
+        let Some(mut watch) = self.load().await? else {
+            return Response::from_json(&StartQuizOutcome::NotPending);
+        };
+        if watch.chat_id != req.chat_id || watch.user_id != req.user_id {
+            return Response::error("watch target mismatch", 400);
+        }
+        let bot = self.bot()?;
+        let now_ms = Date::now().as_millis();
+        match watch.decision {
+            Decision::Pending => {
+                if is_expired(watch.deadline_ms, now_ms) {
+                    let outcome = if self.timeout_pending(&bot, &mut watch, now_ms).await? {
+                        StartQuizOutcome::TimedOut
+                    } else {
+                        StartQuizOutcome::NotPending
+                    };
+                    return Response::from_json(&outcome);
+                }
+                if watch.quiz.is_none() {
+                    let seed = Self::quiz_seed(&watch, now_ms);
+                    let Some(session) = QuizSession::new(req.bank_len, seed) else {
+                        return Response::from_json(&StartQuizOutcome::NotPending);
+                    };
+                    watch.quiz = Some(session);
+                    self.save(&watch).await?;
+                }
+                let Some(quiz) = watch.quiz.as_ref() else {
+                    return Response::from_json(&StartQuizOutcome::NotPending);
+                };
+                let Some(q_idx) = quiz.current_question_index() else {
+                    return Response::from_json(&StartQuizOutcome::NotPending);
+                };
+                Response::from_json(&StartQuizOutcome::Active {
+                    attempt: watch.attempt,
+                    step: quiz.current_step,
+                    total: quiz.total(),
+                    pass_threshold: quiz.pass_threshold,
+                    q_idx,
+                    correct_count: quiz.correct_count,
+                    deadline_ms: watch.deadline_ms,
+                    previous_msg_id: quiz.quiz_msg_id,
+                })
+            }
+            Decision::Banning if watch.timed_out => {
+                self.apply(&bot, &mut watch).await?;
+                Response::from_json(&StartQuizOutcome::TimedOut)
+            }
+            Decision::Banned if watch.timed_out => {
+                self.cleanup(&bot, &watch).await?;
+                Response::from_json(&StartQuizOutcome::TimedOut)
+            }
+            _ => Response::from_json(&StartQuizOutcome::NotPending),
+        }
+    }
+
+    async fn set_quiz_msg(&self, req: SetQuizMsgRequest) -> Result<Response> {
+        let Some(mut watch) = self.load().await? else {
+            return Response::ok("Ignored");
+        };
+        if watch.chat_id != req.chat_id || watch.user_id != req.user_id {
+            return Response::error("watch target mismatch", 400);
+        }
+        if watch.decision == Decision::Pending
+            && watch.attempt == req.attempt
+            && let Some(quiz) = watch.quiz.as_mut()
+        {
+            quiz.quiz_msg_id = Some(req.message_id);
+            self.save(&watch).await?;
+        }
+        Response::ok("OK")
+    }
+
+    async fn answer(&self, req: AnswerRequest) -> Result<Response> {
+        let Some(mut watch) = self.load().await? else {
+            return Response::from_json(&AnswerOutcome::AlreadyResolved);
+        };
+        if watch.chat_id != req.chat_id || watch.user_id != req.user_id {
+            return Response::error("watch target mismatch", 400);
+        }
+        let bot = self.bot()?;
+        let now_ms = Date::now().as_millis();
+
+        match watch.decision {
+            Decision::Pending => {
+                let Some(quiz) = watch.quiz.as_ref() else {
+                    if is_expired(watch.deadline_ms, now_ms) {
+                        let outcome = if self.timeout_pending(&bot, &mut watch, now_ms).await? {
+                            AnswerOutcome::TimedOut
+                        } else {
+                            AnswerOutcome::AlreadyResolved
+                        };
+                        return Response::from_json(&outcome);
+                    }
+                    return Response::from_json(&AnswerOutcome::AlreadyResolved);
+                };
+
+                match quiz.evaluate_answer(
+                    watch.attempt,
+                    req.attempt,
+                    req.step,
+                    req.q_idx,
+                    req.opt_idx,
+                    req.correct,
+                    watch.deadline_ms,
+                    now_ms,
+                ) {
+                    QuizStepEffect::Stale {
+                        current_step,
+                        total,
+                        current_quiz_msg_id,
+                    } => Response::from_json(&AnswerOutcome::StaleStep {
+                        current_step,
+                        total,
+                        current_quiz_msg_id,
+                    }),
+                    QuizStepEffect::TimedOut => {
+                        let outcome = if self.timeout_pending(&bot, &mut watch, now_ms).await? {
+                            AnswerOutcome::TimedOut
+                        } else {
+                            AnswerOutcome::AlreadyResolved
+                        };
+                        Response::from_json(&outcome)
+                    }
+                    QuizStepEffect::Advance {
+                        next_step,
+                        total,
+                        pass_threshold,
+                        next_q_idx,
+                        correct_count,
+                        answered_correct,
+                    } => {
+                        if let Some(quiz_mut) = watch.quiz.as_mut() {
+                            quiz_mut.apply_advance(next_step, correct_count);
+                        }
+                        self.save(&watch).await?;
+                        Response::from_json(&AnswerOutcome::NextQuestion {
+                            attempt: watch.attempt,
+                            step: next_step,
+                            total,
+                            pass_threshold,
+                            next_q_idx,
+                            correct_count,
+                            answered_correct,
+                            deadline_ms: watch.deadline_ms,
+                        })
+                    }
+                    QuizStepEffect::ReadyToSettle {
+                        new_correct_count,
+                        total,
+                        pass_threshold,
+                        passed,
+                        opt_idx,
+                    } => {
+                        if !self.ensure_suspending(&bot, &mut watch).await? {
+                            return Response::from_json(&AnswerOutcome::AlreadyResolved);
+                        }
+                        if let Some(quiz_mut) = watch.quiz.as_mut() {
+                            quiz_mut.apply_final(new_correct_count, opt_idx);
+                        }
+                        watch.decision = if passed {
+                            Decision::Verifying
+                        } else {
+                            Decision::Banning
+                        };
+                        watch.timed_out = false;
+                        watch.ban_until = now_ms / 1000 + 7 * 24 * 3600;
+                        self.save(&watch).await?;
+                        let outcome = match self.apply(&bot, &mut watch).await? {
+                            Resolution::Verified => AnswerOutcome::Verified {
+                                correct_count: new_correct_count,
+                                total,
+                                pass_threshold,
+                            },
+                            Resolution::Banned => AnswerOutcome::Banned {
+                                correct_count: new_correct_count,
+                                total,
+                                pass_threshold,
+                            },
+                            Resolution::AlreadyResolved => AnswerOutcome::AlreadyResolved,
+                        };
+                        Response::from_json(&outcome)
+                    }
+                }
+            }
+            Decision::Verifying => {
+                let retry_info = if watch.attempt == req.attempt {
+                    watch.quiz.as_ref().and_then(|quiz| {
+                        quiz.is_retry_of_final(req.step, req.q_idx, req.opt_idx)
+                            .then_some((quiz.correct_count, quiz.total(), quiz.pass_threshold))
+                    })
+                } else {
+                    None
+                };
+                if let Some((correct_count, total, pass_threshold)) = retry_info {
+                    let outcome = match self.apply(&bot, &mut watch).await? {
+                        Resolution::Verified => AnswerOutcome::Verified {
+                            correct_count,
+                            total,
+                            pass_threshold,
+                        },
+                        _ => AnswerOutcome::AlreadyResolved,
+                    };
+                    Response::from_json(&outcome)
+                } else {
+                    Response::from_json(&AnswerOutcome::AlreadyResolved)
+                }
+            }
+            Decision::Banning => {
+                if watch.timed_out {
+                    if watch.attempt == req.attempt {
+                        self.apply(&bot, &mut watch).await?;
+                        return Response::from_json(&AnswerOutcome::TimedOut);
+                    }
+                    return Response::from_json(&AnswerOutcome::AlreadyResolved);
+                }
+                let retry_info = if watch.attempt == req.attempt {
+                    watch.quiz.as_ref().and_then(|quiz| {
+                        quiz.is_retry_of_final(req.step, req.q_idx, req.opt_idx)
+                            .then_some((quiz.correct_count, quiz.total(), quiz.pass_threshold))
+                    })
+                } else {
+                    None
+                };
+                if let Some((correct_count, total, pass_threshold)) = retry_info {
+                    let outcome = match self.apply(&bot, &mut watch).await? {
+                        Resolution::Banned => AnswerOutcome::Banned {
+                            correct_count,
+                            total,
+                            pass_threshold,
+                        },
+                        _ => AnswerOutcome::AlreadyResolved,
+                    };
+                    Response::from_json(&outcome)
+                } else {
+                    Response::from_json(&AnswerOutcome::AlreadyResolved)
+                }
+            }
+            Decision::Verified | Decision::Banned | Decision::Inactive => {
+                self.cleanup(&bot, &watch).await?;
+                Response::from_json(&AnswerOutcome::AlreadyResolved)
+            }
+            Decision::Initializing => Response::from_json(&AnswerOutcome::AlreadyResolved),
+        }
+    }
+
     async fn resolve(&self, chat_id: i64, user_id: i64, correct: bool) -> Result<Response> {
         let Some(mut watch) = self.load().await? else {
             return Response::from_json(&Resolution::AlreadyResolved);
@@ -310,28 +713,25 @@ impl UserWatchDO {
             return Response::error("watch target mismatch", 400);
         }
         let bot = self.bot()?;
+        let now_ms = Date::now().as_millis();
         match watch.decision {
             Decision::Pending => {
-                let member = bot
-                    .execute(GetChatMember { chat_id, user_id })
-                    .await
-                    .map_err(api_error)?;
-                if member.get("tag").and_then(|v| v.as_str()) != Some("suspending") {
-                    watch.decision = Decision::Inactive;
-                    self.save(&watch).await?;
-                    self.cleanup(&bot, &watch).await?;
+                if !self.ensure_suspending(&bot, &mut watch).await? {
                     return Response::from_json(&Resolution::AlreadyResolved);
                 }
-                watch.decision = if correct {
+                let expired = is_expired(watch.deadline_ms, now_ms);
+                let allow = correct && !expired;
+                watch.decision = if allow {
                     Decision::Verifying
                 } else {
                     Decision::Banning
                 };
-                watch.ban_until = Date::now().as_millis() / 1000 + 7 * 24 * 3600;
+                watch.timed_out = expired;
+                watch.ban_until = now_ms / 1000 + 7 * 24 * 3600;
                 self.save(&watch).await?;
             }
             Decision::Verifying if correct => {}
-            Decision::Banning if !correct => {}
+            Decision::Banning if !correct || watch.timed_out => {}
             Decision::Verified | Decision::Banned | Decision::Inactive => {
                 self.cleanup(&bot, &watch).await?;
                 return Response::from_json(&Resolution::AlreadyResolved);
@@ -351,26 +751,17 @@ impl UserWatchDO {
         {
             // A delayed alarm from an older registration/retry can reach a
             // fresh pending cycle. Preserve its original absolute deadline.
-            self.state.storage().set_alarm(deadline as i64).await?;
+            self.state.storage().set_alarm(alarm_at(deadline)).await?;
             return Response::ok("Waiting for verification deadline");
         }
         let bot = self.bot()?;
         match watch.decision {
             Decision::Pending => {
-                let member = bot
-                    .execute(GetChatMember {
-                        chat_id: watch.chat_id,
-                        user_id: watch.user_id,
-                    })
-                    .await
-                    .map_err(api_error)?;
-                if member.get("tag").and_then(|v| v.as_str()) != Some("suspending") {
-                    watch.decision = Decision::Inactive;
-                    self.save(&watch).await?;
-                    self.cleanup(&bot, &watch).await?;
+                if !self.ensure_suspending(&bot, &mut watch).await? {
                     return Response::ok("Inactive");
                 }
                 watch.decision = Decision::Banning;
+                watch.timed_out = true;
                 watch.ban_until = Date::now().as_millis() / 1000 + 7 * 24 * 3600;
                 self.save(&watch).await?;
             }
@@ -407,6 +798,9 @@ impl DurableObject for UserWatchDO {
         let url = req.url()?;
         match url.path() {
             "/join" => self.join(req.json().await?).await,
+            "/start_quiz" => self.start_quiz(req.json().await?).await,
+            "/set_quiz_msg" => self.set_quiz_msg(req.json().await?).await,
+            "/answer" => self.answer(req.json().await?).await,
             "/resolve" => {
                 let parameter = |name| {
                     url.query_pairs()
@@ -441,5 +835,71 @@ impl DurableObject for UserWatchDO {
                 Response::error("Recovery scheduled", 503)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_watch_json_deserializes_with_defaults() {
+        // Matches pre-upgrade Watch structure stored in UserWatchDO SQLite storage.
+        let legacy_json = r#"{
+            "chat_id": -1001234567890,
+            "user_id": 987654321,
+            "join_id": 42,
+            "membership_join": {"date": 1700000000, "update_id": 99},
+            "msg_id": 100,
+            "decision": "Pending",
+            "ban_until": 0,
+            "pending_registered": true,
+            "restricted": true,
+            "tagged": true,
+            "deadline_ms": 1700000120000
+        }"#;
+        let watch: Watch = serde_json::from_str(legacy_json).expect("legacy watch must parse");
+        assert_eq!(watch.chat_id, -1001234567890);
+        assert_eq!(watch.user_id, 987654321);
+        assert_eq!(watch.decision, Decision::Pending);
+        assert_eq!(watch.deadline_ms, Some(1700000120000));
+        assert_eq!(watch.attempt, 0);
+        assert_eq!(watch.quiz, None);
+        assert!(!watch.timed_out);
+    }
+
+    #[test]
+    fn watch_with_quiz_session_roundtrips_cleanly() {
+        let mut session = QuizSession::new(18, 777).expect("session");
+        session.quiz_msg_id = Some(555);
+        session.apply_advance(3, 2);
+
+        let watch = Watch {
+            chat_id: -1001,
+            user_id: 2002,
+            join_id: 10,
+            membership_join: Some(MembershipJoin {
+                date: 1700000000,
+                update_id: 11,
+            }),
+            msg_id: 300,
+            decision: Decision::Pending,
+            ban_until: 0,
+            join: None,
+            pending_registered: true,
+            restricted: true,
+            tagged: true,
+            deadline_ms: Some(1700000080000),
+            attempt: 2,
+            quiz: Some(session.clone()),
+            timed_out: false,
+        };
+
+        let encoded = serde_json::to_string(&watch).expect("serialize");
+        let decoded: Watch = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded.attempt, 2);
+        assert_eq!(decoded.quiz, Some(session));
+        assert!(!decoded.timed_out);
+        assert_eq!(decoded.deadline_ms, Some(1700000080000));
     }
 }

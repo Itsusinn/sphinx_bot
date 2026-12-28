@@ -2,7 +2,7 @@
 
 A Telegram group verification bot built with Rust and [turingram](https://github.com/EAimTY/turingram), running on Cloudflare Workers.
 
-New members are restricted (suspended) upon joining and must pass a verification question to gain full access. Wrong answers result in a 1-week ban.
+New members are restricted (suspended) upon joining and must answer 8 random non-repeating verification questions within 80 seconds (at least 6 correct) to gain full access. Failing verification or timing out results in a 1-week ban.
 
 ## Configuration
 
@@ -42,7 +42,7 @@ correct = [0, 2, 4]
 ```
 
 - `correct` accepts an **array** of indices (0-based), supporting multiple correct answers.
-- A random question is selected for each verification attempt.
+- At least 8 questions are recommended; 8 unique random questions are selected per verification attempt, and the user must answer all 8 within 80 seconds with at least 6 correct to pass (if the bank has fewer than 8 questions, all unique questions are asked with a proportional 75% ceiling threshold).
 - After modifying `config.toml`, **rebuild and redeploy** for changes to take effect.
 
 ### Group ID
@@ -130,12 +130,13 @@ The suite covers webhook authentication, concurrent verification/timeout decisio
 
 ```
 User joins group
-  → restricted + tag = "suspending"
+  → restricted + tag = "suspending" (80s total deadline)
   → welcome message with button
   → user clicks → opens bot private chat via /start verify_{group_id}
-  → bot asks random question from config.toml
-  → correct answer → unrestrict + clear tag
-  → wrong answer → banned for 1 week
+  → bot draws 8 unique random questions from config.toml and edits the message in place per step
+  → after all 8 answers within 80s:
+      • ≥ 6 correct → unrestrict + clear tag
+      • < 6 correct or 80s timeout → banned for 1 week
 ```
 
-One Durable Object per group/member serializes registration, answers, and timeouts, and persists the chosen outcome before applying it. Failed initialization and alarm operations are retried every 30 seconds; pending verification keeps its original two-minute deadline. Temporary failures do not clear pending state or silently lift restrictions. Successful verification removes the member's individual restrictions so the group's default permissions apply.
+One Durable Object per group/member serializes registration, per-step quiz answers, and timeouts, and persists the chosen outcome before applying it. Failed initialization and alarm operations are retried every 30 seconds; pending verification keeps its original 80-second deadline. Temporary failures do not clear pending state or silently lift restrictions. Successful verification removes the member's individual restrictions so the group's default permissions apply.
