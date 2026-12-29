@@ -3,6 +3,7 @@ target/
 
 # Wrangler / Cloudflare Workers
 .wrangler/
+/deploy.log
 build/
 node_modules/
 
@@ -10,6 +11,7 @@ node_modules/
 .dev.vars
 .env
 *.local.toml
+/.claude/settings.local.json
 
 # macOS
 .DS_Store
