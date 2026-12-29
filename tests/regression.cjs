@@ -171,7 +171,7 @@ async function fixture(t, overrides = {}) {
   const activeQuizMsg = new Map();
   let aiHandler = async () => ({
     status: 200,
-    body: { response: JSON.stringify({ is_spam: false, confidence: 0.05, reason: 'clean' }) },
+    body: { response: JSON.stringify({ is_spam: false, spam_probability: 0.05, reason: 'clean' }) },
   });
   let sequence = 1000;
   const mf = new Miniflare({
@@ -366,6 +366,14 @@ async function fixture(t, overrides = {}) {
     async expireBan(uid) { return (await watch(uid)).fetch('https://do/audit-expire-ban'); },
     async expireDeadline(uid) { return (await watch(uid)).fetch('https://do/audit-expire-deadline'); },
     async expireSpamWatch(uid) { return (await watch(uid)).fetch('https://do/audit-expire-spam-watch'); },
+    async seedWatch(uid, fields) {
+      const record = { chat_id: group, user_id: uid, join_id: 0, msg_id: 100,
+        decision: 'Verified', ban_until: 0, ...fields };
+      const res = await (await watch(uid)).fetch('https://do/audit-legacy', {
+        method: 'POST', body: JSON.stringify({ watch: record }),
+      });
+      assert.equal(res.status, 200);
+    },
     async seedLegacy(uid) {
       members.set(uid, { status: 'restricted', tag: 'suspending' });
       await (await watch(uid)).fetch('https://do/audit-legacy', {method:'POST', body:JSON.stringify({chat_id:group,user_id:uid,msg_id:100})});
@@ -807,6 +815,43 @@ test('long-delayed ban retry cannot accidentally request a permanent Telegram ba
   assert(remaining > 6 * 24 * 3600 && remaining <= 7 * 24 * 3600 + 5);
 });
 
+test('only recent verified pre-AI records receive one watch anchored to the original join', { timeout: 15000 }, async t => {
+  const f = await fixture(t, { SPAM_CHECK_MESSAGE_LIMIT: '2', SPAM_WATCH_TTL_SECS: '3600' });
+  const date = Math.floor(Date.now() / 1000) - 600;
+  const membership_join = { date, update_id: 123 };
+  const send = async uid => {
+    assert.equal((await f.post(f.message(uid, '会斗音吧，会手机，会来㊣!', group))).status, 200);
+    await f.drainBackground();
+  };
+  await f.seedWatch(401, { membership_join });
+  await send(401);
+  const slot = (await f.state(401)).values.watch.spam_watch;
+  assert.equal(slot.expires_at_ms, (date + 3600) * 1000);
+  assert.equal(slot.checked_count, 1);
+  await f.restart(401);
+  await send(401);
+  await send(401);
+  await f.restart(401);
+  await send(401);
+  assert.equal(f.aiCalls.length, 2);
+
+  // The old message-based join path has only a verification deadline.
+  await f.seedWatch(402, { deadline_ms: date * 1000 + 120000 });
+  await send(402);
+  assert.equal((await f.state(402)).values.watch.spam_watch.expires_at_ms, slot.expires_at_ms);
+  assert.equal(f.aiCalls.length, 3);
+
+  await f.seedWatch(403, { membership_join, spam_watch: null });
+  await f.seedWatch(404, { membership_join: { ...membership_join, date: date - 3600 } });
+  await f.seedWatch(405, {});
+  await f.seedWatch(406, { membership_join, decision: 'Pending' });
+  await f.seedWatch(407, { membership_join: { ...membership_join, date: date + 3600 } });
+  for (const uid of [403, 404, 405, 406, 407]) await send(uid);
+  await f.restart(404);
+  await send(404);
+  assert.equal(f.aiCalls.length, 3);
+});
+
 test('spam check inspects only newly verified members first N messages, handles captions, skips old users/stickers/emojis/expired', { timeout: 15000 }, async t => {
   const f = await fixture(t, { SPAM_CHECK_MESSAGE_LIMIT: '3', SPAM_ACTION: 'delete' });
 
@@ -836,7 +881,7 @@ test('spam check inspects only newly verified members first N messages, handles 
 
   // 4th message exceeds limit -> skipped with zero AI calls and watch state removed
   f.setAiHandler(async () => ({
-    body: { response: JSON.stringify({ is_spam: true, confidence: 0.99, reason: 'ad' }) },
+    body: { response: JSON.stringify({ is_spam: true, spam_probability: 0.99, reason: 'ad' }) },
   }));
   assert.equal((await f.post(f.message(302, '第四条消息就算像广告也不再查', group))).status, 200);
   await f.drainBackground();
@@ -865,7 +910,7 @@ test('edited_message catches benign messages edited into spam including on the N
       body: {
         response: JSON.stringify({
           is_spam: isSpam,
-          confidence: isSpam ? 0.96 : 0.05,
+          spam_probability: isSpam ? 0.96 : 0.05,
           reason: isSpam ? 'edited spam ad' : 'benign',
         }),
       },
@@ -894,7 +939,7 @@ test('edited_message catches benign messages edited into spam including on the N
 
 test('SPAM_ACTION modes log, delete, mute, and ban execute the expected Telegram APIs', { timeout: 15000 }, async t => {
   const spamResponse = async () => ({
-    body: { response: JSON.stringify({ is_spam: true, confidence: 0.95, reason: 'crypto scam' }) },
+    body: { response: JSON.stringify({ is_spam: true, spam_probability: 0.95, reason: 'crypto scam' }) },
   });
 
   // 1. log (shadow mode)
@@ -971,7 +1016,7 @@ test('low confidence does not trigger action and SPAM_CHECK_ENABLED=false disabl
   const beforeCalls = f.calls.length;
 
   f.setAiHandler(async () => ({
-    body: { response: JSON.stringify({ is_spam: true, confidence: 0.84, reason: 'borderline' }) },
+    body: { response: JSON.stringify({ is_spam: true, spam_probability: 0.84, reason: 'borderline' }) },
   }));
   assert.equal((await f.post(f.message(321, '看起来有点像广告但置信度不够', group))).status, 200);
   await f.drainBackground();
@@ -981,7 +1026,7 @@ test('low confidence does not trigger action and SPAM_CHECK_ENABLED=false disabl
   // Disabled switch skips AI completely
   const fDisabled = await fixture(t, { SPAM_CHECK_ENABLED: 'false', SPAM_ACTION: 'ban' });
   fDisabled.setAiHandler(async () => ({
-    body: { response: JSON.stringify({ is_spam: true, confidence: 1.0, reason: 'spam' }) },
+    body: { response: JSON.stringify({ is_spam: true, spam_probability: 1.0, reason: 'spam' }) },
   }));
   await fDisabled.join(322);
   assert.equal((await fDisabled.completeQuiz(322, 8)).response.status, 200);
@@ -1033,7 +1078,7 @@ test('AI errors, invalid outputs, and missing AI binding fail open while webhook
       started.resolve();
       await release.promise;
       return {
-        body: { response: JSON.stringify({ is_spam: true, confidence: 0.99, reason: 'delayed ad' }) },
+        body: { response: JSON.stringify({ is_spam: true, spam_probability: 0.99, reason: 'delayed ad' }) },
       };
     });
 

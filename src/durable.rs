@@ -156,8 +156,39 @@ pub(crate) struct Watch {
     pub(crate) quiz: Option<QuizSession>,
     #[serde(default)]
     pub(crate) timed_out: bool,
-    #[serde(default)]
-    pub(crate) spam_watch: Option<crate::spam::SpamWatchState>,
+    // Missing on pre-AI records. A present null/undefined is a closed watch
+    // and must survive storage round trips without granting a second quota.
+    #[serde(
+        default,
+        deserialize_with = "present_watch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    spam_watch: Option<Option<crate::spam::SpamWatchState>>,
+}
+
+fn present_watch<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<crate::spam::SpamWatchState>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+impl Watch {
+    fn legacy_start_ms(&self, now_ms: u64) -> Option<u64> {
+        // The top-level join can refer to a previous membership after a rejoin.
+        let membership = match &self.join {
+            Some(join) => join.membership_join,
+            None => self.membership_join,
+        };
+        let start = match membership {
+            Some(event) => u64::try_from(event.date).ok()?.checked_mul(1000)?,
+            None => {
+                // Before the quiz introduced attempt numbers, the timeout was 120s.
+                let timeout_ms = if self.attempt == 0 { 120_000 } else { 80_000 };
+                self.deadline_ms?.checked_sub(timeout_ms)?
+            }
+        };
+        (start > 0 && start <= now_ms).then_some(start)
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -204,7 +235,7 @@ impl UserWatchDO {
             attempt: 0,
             quiz: None,
             timed_out: false,
-            spam_watch: None,
+            spam_watch: Some(None),
         }))
     }
 
@@ -303,7 +334,7 @@ impl UserWatchDO {
                     attempt: next_attempt,
                     quiz: None,
                     timed_out: false,
-                    spam_watch: None,
+                    spam_watch: Some(None),
                 }
             }
         };
@@ -403,11 +434,11 @@ impl UserWatchDO {
                     .map_err(api_error)?;
                 watch.decision = Decision::Verified;
                 let spam_cfg = crate::spam::SpamConfig::from_env(&self.env);
-                watch.spam_watch = crate::spam::SpamWatchState::new_if_applicable(
+                watch.spam_watch = Some(crate::spam::SpamWatchState::new_if_applicable(
                     spam_cfg.message_limit,
                     spam_cfg.watch_ttl_secs,
                     Date::now().as_millis(),
-                );
+                ));
                 Resolution::Verified
             }
             Decision::Banning => {
@@ -771,17 +802,30 @@ impl UserWatchDO {
         }
         if watch.decision != Decision::Verified {
             return Response::from_json(&crate::spam::SpamWatchDecision::Skip {
-                reason: crate::spam::SpamWatchSkipReason::NotWatched,
+                reason: crate::spam::SpamWatchSkipReason::NotVerified,
             });
         }
+        let now_ms = Date::now().as_millis();
+        let legacy = watch.spam_watch.is_none();
+        if legacy {
+            let ttl = crate::spam::SpamConfig::from_env(&self.env).watch_ttl_secs;
+            let Some(start) = watch.legacy_start_ms(now_ms) else {
+                return Response::from_json(&crate::spam::SpamWatchDecision::Skip {
+                    reason: crate::spam::SpamWatchSkipReason::UnknownJoinTime,
+                });
+            };
+            watch.spam_watch = Some(crate::spam::SpamWatchState::new_if_applicable(
+                req.limit, ttl, start,
+            ));
+        }
         let (decision, mutated) = crate::spam::consume_watch_slot(
-            &mut watch.spam_watch,
+            watch.spam_watch.get_or_insert(None),
             req.message_id,
             req.is_edit,
             req.limit,
-            Date::now().as_millis(),
+            now_ms,
         );
-        if mutated {
+        if legacy || mutated {
             self.save(&watch).await?;
         }
         Response::from_json(&decision)
@@ -942,7 +986,7 @@ mod tests {
             attempt: 2,
             quiz: Some(session.clone()),
             timed_out: false,
-            spam_watch: spam_watch.clone(),
+            spam_watch: Some(spam_watch.clone()),
         };
 
         let encoded = serde_json::to_string(&watch).expect("serialize");
@@ -951,6 +995,6 @@ mod tests {
         assert_eq!(decoded.quiz, Some(session));
         assert!(!decoded.timed_out);
         assert_eq!(decoded.deadline_ms, Some(1700000080000));
-        assert_eq!(decoded.spam_watch, spam_watch);
+        assert_eq!(decoded.spam_watch, Some(spam_watch));
     }
 }

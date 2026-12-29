@@ -2,7 +2,7 @@
 
 A Telegram group verification bot built with Rust and [turingram](https://github.com/EAimTY/turingram), running on Cloudflare Workers.
 
-New members are restricted (suspended) upon joining and must answer 8 random non-repeating verification questions within 80 seconds (at least 6 correct) to gain full access. Failing verification or timing out results in a 1-week ban. After passing verification, the bot optionally runs Cloudflare Workers AI anti-spam checks asynchronously on the new member's first N group messages (`text`, `caption`, and `edited_message`) while skipping existing members with zero AI overhead.
+New members are restricted (suspended) upon joining and must answer 8 random non-repeating verification questions within 80 seconds (at least 6 correct) to gain full access. Failing verification or timing out results in a 1-week ban. After passing verification, the bot optionally runs Cloudflare Workers AI anti-spam checks asynchronously on the new member's first N group messages (`text`, `caption`, and `edited_message`) within a limited observation window.
 
 ## Configuration
 
@@ -27,7 +27,11 @@ echo "-1001234567890" | npx wrangler secret put MONITORED_GROUPS
 
 ### Anti-Spam Configuration (Cloudflare Workers AI in `wrangler.toml`)
 
-`wrangler.toml` binds Cloudflare Workers AI (`[ai] binding = "AI"`) and configures new-member anti-spam via `[vars]`. Only newly verified members are added to the observation window inside `UserWatchDO`; existing members and non-watched users incur zero AI calls. Checks execute asynchronously via `ctx.wait_until(...)` so Telegram webhooks always return `200 OK` promptly, and all AI/binding/parse failures **fail open**.
+`wrangler.toml` binds Cloudflare Workers AI (`[ai] binding = "AI"`) and configures new-member anti-spam via `[vars]`. Verification starts a per-member observation window in `UserWatchDO`. Members outside this window incur zero AI calls. Checks execute asynchronously via `ctx.wait_until(...)` so Telegram webhooks always return `200 OK` promptly, and all AI/binding/parse failures **fail open**.
+
+**Upgrading from a version without AI checks.** On the next eligible message, the bot starts checking verified members whose records lack the `spam_watch` field and whose original window is still open. It counts up to the configured limit from that message onward. The window runs from the Telegram join time, or from the start of verification inferred from the stored deadline. Records with no reliable timestamp are skipped. Expired and exhausted watches stay closed.
+
+When a candidate is skipped by `UserWatchDO`, the bot emits a `spam_check_skipped` event with the chat, user and message IDs, message source and reason. Reasons include `NotWatched`, `NotVerified`, `UnknownJoinTime`, `Expired`, `LimitReached`, `DuplicateMessage` and `EditLimitReached`. The event omits message text.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -35,8 +39,8 @@ echo "-1001234567890" | npx wrangler secret put MONITORED_GROUPS
 | `SPAM_AI_MODEL` | `"@cf/meta/llama-3.1-8b-instruct-fp8-fast"` | Workers AI model name used for spam classification |
 | `SPAM_CHECK_MESSAGE_LIMIT` | `"5"` | Number of initial group messages (`text` / `caption`) inspected per newly verified member before automatic removal from the watch list |
 | `SPAM_WATCH_TTL_SECS` | `"604800"` | Watch window expiration TTL in seconds (default 7 days) |
-| `SPAM_ACTION` | `"delete"` | Action when a message is classified as spam with confidence `>= SPAM_CONFIDENCE_THRESHOLD` (case-insensitive; see options below) |
-| `SPAM_CONFIDENCE_THRESHOLD` | `"0.8"` | Minimum confidence (`0.0`–`1.0`) required to trigger `SPAM_ACTION` |
+| `SPAM_ACTION` | `"delete"` | Action when a message is classified as spam with `spam_probability >= SPAM_CONFIDENCE_THRESHOLD` (case-insensitive; see options below) |
+| `SPAM_CONFIDENCE_THRESHOLD` | `"0.8"` | Minimum `spam_probability` (`0.0`–`1.0`) required to trigger `SPAM_ACTION` |
 | `SPAM_MUTE_DURATION_SECS` | `"86400"` | Mute duration in seconds for `mute` / `delete_and_restrict` (default 24 hours; valid range `60`–`31536000`) |
 | `SPAM_BAN_DURATION_SECS` | `"604800"` | Ban duration in seconds for `ban` / `delete_and_ban` (default 7 days; valid range `60`–`31536000`) |
 
